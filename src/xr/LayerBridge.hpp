@@ -40,6 +40,20 @@ struct BufferHandoff {
     uint64_t modifier = 0;
     int width = 0;
     int height = 0;
+    //! The buffer's part the surface shows (wp_viewport's source: Firefox's video scrolled partly out of its page shows
+    //! only its visible part), in buffer pixels; cropWidth 0: all of it.
+    int cropX = 0;
+    int cropY = 0;
+    int cropWidth = 0;
+    int cropHeight = 0;
+    int shownWidth() const
+    {
+        return cropWidth > 0 ? cropWidth : width;
+    }
+    int shownHeight() const
+    {
+        return cropHeight > 0 ? cropHeight : height;
+    }
     std::vector<DmabufPlane> planes; //!< dmabuf
     QByteArray pixels; //!< shm: a copy of the client's pixels
     int stride = 0; //!< shm
@@ -122,6 +136,9 @@ struct PointerEvent {
         NotificationActivate, //!< a notification tapped: button = its id (its default action, then closed; no window)
         NotificationDismiss, //!< a notification dismissed: button = its id, 0: all of them (no window)
         NotificationAction, //!< a notification's action button: button = its id, index = which (no window)
+        MediaPause, //!< the live view starts: what plays pauses (no window)
+        MediaResume, //!< it ends: what it paused plays again (no window)
+        Redraw, //!< the window's pictures again (its current buffers, as if just committed): shown in other colours, paused
     };
     Type type = Type::Motion;
     int windowId = 0;

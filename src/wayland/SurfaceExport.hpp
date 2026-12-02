@@ -4,6 +4,8 @@
 
 #include "wayland/Listener.hpp"
 
+#include <QRect>
+
 #include <cstdint>
 
 struct wlr_surface;
@@ -48,6 +50,7 @@ private:
     uint32_t m_shmFormat = 0; //!< the client's shared-memory format, for reading its updates back from the texture
     bool m_readbackWarned = false;
     bool m_ownDescription = false; //!< a video surface that has had a colour description of its own
+    QRect m_crop; //!< the buffer's part shown last (RIFT_HOME_LOG_CROPS: changes logged)
     double m_scaleTold = 0.0; //!< the apps' scale last told (0: not yet)
 };
 

@@ -1,0 +1,87 @@
+#version 450
+// SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+// SPDX-License-Identifier: Apache-2.0
+// A window's 3D (Video3d): its full-size picture made small (the depth model's size) and SDR, into a buffer Rift Home
+// reads back: what the model looks at, and what tells a 3D film's two pictures from a 2D one. Each pixel averages
+// 4 x 4 taps over its footprint, in linear light; HDR's highlights eased into SDR's range (the model saw photos).
+// OUTPUT_FLOAT: from a 16-bit float image (PQ or linear values), else an 8-bit one (sRGB values).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#ifdef OUTPUT_FLOAT
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D picture;
+#else
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D picture;
+#endif
+layout(set = 0, binding = 1, std430) writeonly buffer Probe {
+    uint pixels[]; // RGBA, 8 bits a channel, rows packed
+} probe;
+
+layout(push_constant) uniform Params {
+    ivec2 pictureSize; // the full-size picture's pixels
+    ivec2 probeSize;
+    uint encoding; // 0: linear values (1.0 SDR's white), 1: sRGB, 2: PQ
+    float whiteNits; // PQ: SDR's white in it (203)
+} p;
+
+vec3 srgbToLinear(vec3 c)
+{
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec3 linearToSrgb(vec3 c)
+{
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+const float m1 = 2610.0 / 16384.0;
+const float m2 = 2523.0 / 4096.0 * 128.0;
+const float c1 = 3424.0 / 4096.0;
+const float c2 = 2413.0 / 4096.0 * 32.0;
+const float c3 = 2392.0 / 4096.0 * 32.0;
+
+vec3 pqToNits(vec3 e)
+{
+    const vec3 x = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2));
+    return 10000.0 * pow(max(x - c1, 0.0) / (c2 - c3 * x), vec3(1.0 / m1));
+}
+
+// SDR's light (1.0 its white) from the picture's values (premultiplied alpha: a video is opaque; its alpha ignored).
+vec3 light(vec4 c)
+{
+    if (p.encoding == 1u) {
+        return srgbToLinear(c.rgb);
+    }
+    if (p.encoding == 2u) {
+        return pqToNits(c.rgb) / max(p.whiteNits, 1.0);
+    }
+    return max(c.rgb, vec3(0.0));
+}
+
+// Up to 0.8 as it is; above it eased towards 1 (an HDR highlight still brighter than what is around it).
+vec3 eased(vec3 v)
+{
+    const float knee = 0.8;
+    return mix(v, knee + (1.0 - knee) * (1.0 - exp(-(v - knee) / (1.0 - knee))), greaterThan(v, vec3(knee)));
+}
+
+void main()
+{
+    const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= p.probeSize.x || c.y >= p.probeSize.y) {
+        return;
+    }
+    const vec2 footprint = vec2(p.pictureSize) / vec2(p.probeSize);
+    vec3 sum = vec3(0.0);
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            const vec2 at = (vec2(c) + (vec2(i, j) + 0.5) / 4.0) * footprint;
+            const ivec2 s = clamp(ivec2(at), ivec2(0), p.pictureSize - 1);
+            sum += light(imageLoad(picture, s));
+        }
+    }
+    const vec3 srgb = linearToSrgb(eased(sum / 16.0));
+    const uvec3 v = uvec3(srgb * 255.0 + 0.5);
+    probe.pixels[c.y * p.probeSize.x + c.x] = v.r | (v.g << 8) | (v.b << 16) | (255u << 24);
+}

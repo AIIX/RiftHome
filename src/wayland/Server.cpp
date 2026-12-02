@@ -973,9 +973,20 @@ QString Server::x11Display() const
     return m_xwayland && m_xwayland->display_name ? QString::fromLatin1(m_xwayland->display_name) : QString();
 }
 
+void Server::holdFrames(bool hold)
+{
+    if (hold != m_framesHeld) {
+        m_framesHeld = hold;
+        qCInfo(lcWayland) << (hold ? "frames held: the windows are not shown (the live view)" : "frames go on: the windows show again");
+    }
+}
+
 void Server::sendFrameDone(const timespec &now)
 {
     ++m_framesPaced;
+    if (m_framesHeld) {
+        return;
+    }
     // Every mapped window, visible in the flat view or not: in the headset all of them are.
     for (Window *window : std::as_const(m_windows)) {
         if (window->isMapped()) {
@@ -1244,6 +1255,9 @@ void Server::handleXrInput(const Xr::PointerEvent &event)
         return;
     case Type::Focus:
         focusWindow(window);
+        return;
+    case Type::Redraw:
+        publishCurrentBuffers(window);
         return;
     default:
         break;

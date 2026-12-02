@@ -28,6 +28,7 @@ Color::PixelKind pixelKind(uint32_t fourcc)
     case DRM_FORMAT_RGBA8888:
     case DRM_FORMAT_BGRX8888:
     case DRM_FORMAT_BGRA8888:
+    case DRM_FORMAT_NV12: // 8-bit YUV 4:2:0 video (Firefox's SDR video, VA-API): converted to RGB in the window pass
         return Color::PixelKind::Unorm8;
     case DRM_FORMAT_XRGB2101010:
     case DRM_FORMAT_ARGB2101010:

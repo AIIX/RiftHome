@@ -3,9 +3,11 @@
 // Rift Home's Settings: a window in Rift Home like any app, for the system (network, sound, date and
 // time, power) and for Rift Home itself (frames, room, keyboard), without Plasma or GNOME.
 
+#include "settings/Video3dSetup.hpp"
 #include "settings/Authentication.hpp"
 #include "settings/Backends.hpp"
 #include "graphics/RadianceHdr.hpp"
+#include "xr/RoomPackage.hpp"
 
 #include <QCommandLineParser>
 #include <QGuiApplication>
@@ -151,7 +153,12 @@ public:
     {
         const int width = requested.width() > 0 ? requested.width() : 360;
         QImage image;
-        if (id.endsWith(QLatin1String(".hdr"), Qt::CaseInsensitive)) {
+        if (id.endsWith(QLatin1String(".riftroom"), Qt::CaseInsensitive)) {
+            image = RiftHome::Room::preview(id); // the package's own picture of the room
+            if (!image.isNull()) {
+                image = image.scaledToWidth(width, Qt::SmoothTransformation);
+            }
+        } else if (id.endsWith(QLatin1String(".hdr"), Qt::CaseInsensitive)) {
             if (const auto hdr = RiftHome::Graphics::loadRadianceHdr(id)) {
                 const float exposure = 1.0f; // as authored, as the room shows it
                 const int height = std::max(1, width * hdr->height / std::max(1, hdr->width));
@@ -200,7 +207,7 @@ int main(int argc, char **argv)
     parser.addHelpOption();
     const QCommandLineOption pageOption(QStringLiteral("page"), QStringLiteral("The page to open (0 network, 1 Bluetooth ... 6 controllers, 7 power, 8 about)."), QStringLiteral("n"), QStringLiteral("-1"));
     const QCommandLineOption screenshotOption(QStringLiteral("screenshot"), QStringLiteral("Save the window as a PNG after 3 s and quit (previews)."), QStringLiteral("file"));
-    const QCommandLineOption previewSheetOption(QStringLiteral("preview-sheet"), QStringLiteral("Open a sheet at start (previews): rooms."), QStringLiteral("name"));
+    const QCommandLineOption previewSheetOption(QStringLiteral("preview-sheet"), QStringLiteral("Open a sheet at start (previews): rooms, roomSettings, video3d."), QStringLiteral("name"));
     const QCommandLineOption screenshotHeightOption(QStringLiteral("screenshot-height"), QStringLiteral("The window's height for --screenshot (whole pages)."), QStringLiteral("pixels"));
     // Rift Home's own session: Settings waits in the background as the session's password agent; its
     // window comes for a prompt (and goes after), or when the dock asks for Settings.
@@ -246,6 +253,8 @@ int main(int argc, char **argv)
     context->setContextProperty(QStringLiteral("sound"), &sound);
     context->setContextProperty(QStringLiteral("dateTime"), &dateTime);
     context->setContextProperty(QStringLiteral("riftSettings"), &riftSettings);
+    RiftHome::Settings::Video3dSetup video3dSetup(&riftSettings);
+    context->setContextProperty(QStringLiteral("video3dSetup"), &video3dSetup);
     context->setContextProperty(QStringLiteral("system"), &system);
     context->setContextProperty(QStringLiteral("auth"), &auth);
     context->setContextProperty(QStringLiteral("startPage"), std::max(page, 0));

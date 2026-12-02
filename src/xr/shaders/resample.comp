@@ -26,9 +26,31 @@ layout(push_constant) uniform Params {
     ivec2 masterSize; // the full-size image's pixels
     ivec2 shownSize; // the copy's pixels
     uint encoding; // 0: linear values, 1: sRGB, 2: PQ (the runtime decodes PQ without the alpha, as here)
-    uint mode; // 0: smaller, area filter; 1: twice as big, Lanczos-2
+    uint mode; // 0: smaller, area filter; 1: twice as big, Lanczos-2; 2: twice as big through a lens (below)
     uint edges; // the window's own edges, their outermost pixels clear: 1 left, 2 top, 4 right, 8 bottom
+    float sharpen; // twice as big: sharpened this much (0 none): a live room's soft camera picture made crisper
+    // Mode 2: a camera's picture made a true pinhole's (straight lines straight). Its lens (OpenCV's rational model, in
+    // the full-size image's pixels: centre of the top-left pixel 0, 0): fx, fy, cx, cy; k1 k2 k3 k4; k5 k6 p1 p2. The
+    // pinhole picture has the full-size image's size, its middle on the optical axis, focal length focal (in its pixels).
+    vec4 lensCamera;
+    vec4 lensRadial;
+    vec4 lensMore;
+    float focal;
+    float feather; // through a lens: the picture's edges faded out over this share of each side (0: as it is)
+    // A rolling shutter: how the camera turned while its rows were read, top row to bottom (a rotation vector in its
+    // axes: x right, y down, z forward); each row is taken back by its part of it (none: all at once). w: through a lens,
+    // how much bigger the copy is (2; 1: the same size, a picture already finer than the display; 0: 2).
+    vec4 rowsTurn;
+    // Through a lens, shown in front of the eyes: how the camera has turned since the picture was taken (a quaternion
+    // x y z w in its axes, from the shown picture's rays to the taken one's; 0 0 0 1: as it was taken), so the room in
+    // it stays where it is while the head turns (what was not seen yet: beyond the picture).
+    vec4 view;
 } p;
+
+vec3 turned(vec4 q, vec3 v)
+{
+    return v + 2.0 * q.w * cross(q.xyz, v) + 2.0 * cross(q.xyz, cross(q.xyz, v));
+}
 
 // On the window's own edge: the copy's outermost pixel there (and the extra row or column repeating it).
 bool onEdge(ivec2 c)
@@ -116,35 +138,124 @@ float lanczos2(float x)
     return 2.0 * sin(pi * x) * sin(pi * x / 2.0) / (pi * pi * x * x);
 }
 
-// Twice as big: output pixel o sits at (o + 0.5) / 2 - 0.5 in the full-size image's texel centres; 4 x 4 taps.
+// Where a pinhole picture's pixel @p o (its pixel centres at integers, the full-size image's size) is in the camera's
+// picture through its lens (forward, no iteration): its ray x = X/Z, y = Y/Z through the rational model.
+vec2 project(vec2 ray)
+{
+    const float r2 = dot(ray, ray), r4 = r2 * r2, r6 = r4 * r2;
+    const float f = (1.0 + p.lensRadial.x * r2 + p.lensRadial.y * r4 + p.lensRadial.z * r6)
+        / (1.0 + p.lensRadial.w * r2 + p.lensMore.x * r4 + p.lensMore.y * r6);
+    const float p1 = p.lensMore.z, p2 = p.lensMore.w;
+    const vec2 d = vec2(ray.x * f + 2.0 * p1 * ray.x * ray.y + p2 * (r2 + 2.0 * ray.x * ray.x),
+                        ray.y * f + p1 * (r2 + 2.0 * ray.y * ray.y) + 2.0 * p2 * ray.x * ray.y);
+    return p.lensCamera.xy * d + p.lensCamera.zw;
+}
+
+// The pinhole picture (as at its middle row's moment) through a rolling shutter: the row its ray fell on was read when
+// the camera had turned by its part of rowsTurn, where the ray then was (found again from that row, twice).
+vec2 throughLens(vec2 o)
+{
+    vec3 ray = vec3((o - (vec2(p.masterSize) - 1.0) / 2.0) / p.focal, 1.0);
+    if (p.view.w < 1.0 && dot(p.view.xyz, p.view.xyz) > 0.0) {
+        ray = turned(p.view, ray);
+        if (ray.z <= 0.05) {
+            return vec2(-1e9); // behind where the camera looked
+        }
+        ray /= ray.z;
+    }
+    vec2 at = project(ray.xy);
+    if (dot(p.rowsTurn.xyz, p.rowsTurn.xyz) > 0.0) {
+        for (int i = 0; i < 3; ++i) {
+            const float s = clamp((at.y + 0.5) / float(p.masterSize.y), 0.0, 1.0) - 0.5;
+            const vec3 then = ray - cross(p.rowsTurn.xyz * s, ray);
+            at = project(then.xy / then.z);
+        }
+    }
+    return at;
+}
+
+// Twice as big: output pixel o sits at (o + 0.5) / 2 - 0.5 in the full-size image's texel centres (through a lens:
+// where its ray falls); 4 x 4 taps around it.
+// Sharpened (p.sharpen): as if each texel were first pushed away from its neighbours' mean across and down (an unsharp
+// mask, k = 2 sharpen) before Lanczos-2: folded into the weights, 6 x 6 taps in one pass (no array of texels kept: a
+// window of them spilled out of the GPU's registers); the result kept within the 4 x 4 texels it is made of (no halo).
 void enlarge(ivec2 xy)
 {
-    const vec2 c = (vec2(xy) + 0.5) / 2.0 - 0.5;
-    const ivec2 base = ivec2(floor(c)) - 1;
-    vec4 wx, wy;
-    for (int i = 0; i < 4; ++i) {
-        wx[i] = lanczos2(c.x - float(base.x + i));
-        wy[i] = lanczos2(c.y - float(base.y + i));
+    vec2 c = (vec2(xy) + 0.5) / 2.0 - 0.5;
+    if (p.mode == 2u) {
+        const float scale = p.rowsTurn.w > 0.0 ? p.rowsTurn.w : 2.0;
+        c = throughLens((vec2(xy) + 0.5) / scale - 0.5);
+        if (any(lessThan(c, vec2(-0.5))) || any(greaterThan(c, vec2(p.masterSize) - 0.5))) {
+            imageStore(target, xy, vec4(0.0)); // beyond the camera's picture
+            return;
+        }
     }
-    wx /= dot(wx, vec4(1.0));
-    wy /= dot(wy, vec4(1.0));
+    const ivec2 base = ivec2(floor(c)) - 1;
+    float wx[6], wy[6];
+    wx[0] = 0.0;
+    wx[5] = 0.0;
+    wy[0] = 0.0;
+    wy[5] = 0.0;
+    float sx = 0.0, sy = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        wx[i + 1] = lanczos2(c.x - float(base.x + i));
+        wy[i + 1] = lanczos2(c.y - float(base.y + i));
+        sx += wx[i + 1];
+        sy += wy[i + 1];
+    }
+    for (int i = 1; i <= 4; ++i) {
+        wx[i] /= sx;
+        wy[i] /= sy;
+    }
+    if (p.sharpen > 0.0) {
+        // sum_i w_i (t_i + k (t_i - (t_{i-1} + t_{i+1}) / 2)) = sum_i t_i ((1 + k) w_i - k (w_{i-1} + w_{i+1}) / 2)
+        const float k = 2.0 * p.sharpen;
+        float ox[6], oy[6];
+        for (int i = 0; i < 6; ++i) {
+            ox[i] = wx[i];
+            oy[i] = wy[i];
+        }
+        for (int i = 0; i < 6; ++i) {
+            const float lx = (i > 0 ? ox[i - 1] : 0.0) + (i < 5 ? ox[i + 1] : 0.0);
+            const float ly = (i > 0 ? oy[i - 1] : 0.0) + (i < 5 ? oy[i + 1] : 0.0);
+            wx[i] = (1.0 + k) * ox[i] - k * 0.5 * lx;
+            wy[i] = (1.0 + k) * oy[i] - k * 0.5 * ly;
+        }
+    }
+    const int first = p.sharpen > 0.0 ? 0 : 1, last = p.sharpen > 0.0 ? 5 : 4;
     vec4 sum = vec4(0.0);
-    for (int j = 0; j < 4; ++j) {
+    vec4 least = vec4(1e30), most = vec4(-1e30);
+    for (int j = first; j <= last; ++j) {
         vec4 row = vec4(0.0);
-        for (int i = 0; i < 4; ++i) {
-            row += wx[i] * texel(base + ivec2(i, j));
+        for (int i = first; i <= last; ++i) {
+            const vec4 t = texel(base + ivec2(i - 1, j - 1));
+            row += wx[i] * t;
+            if (i >= 1 && i <= 4 && j >= 1 && j <= 4) {
+                least = min(least, t);
+                most = max(most, t);
+            }
         }
         sum += wy[j] * row;
     }
+    if (p.sharpen > 0.0) {
+        sum = clamp(sum, least, most);
+    }
     sum.a = clamp(sum.a, 0.0, 1.0);
     sum.rgb = clamp(sum.rgb, vec3(0.0), vec3(p.encoding == 0u ? 65504.0 : sum.a)); // premultiplied: no more than its alpha
+    if (p.mode == 2u && p.feather > 0.0) {
+        // Its edges faded out (an opaque picture, NV12), into what is shown around it.
+        const vec2 size = vec2(p.masterSize);
+        const vec2 inside = min(c + 0.5, size - 0.5 - c) / (size * p.feather);
+        const vec2 f = clamp(inside, 0.0, 1.0);
+        sum *= (f.x * f.x * (3.0 - 2.0 * f.x)) * (f.y * f.y * (3.0 - 2.0 * f.y));
+    }
     imageStore(target, xy, fromLinear(sum));
 }
 
 void main()
 {
     const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
-    if (p.mode == 1u) {
+    if (p.mode == 1u || p.mode == 2u) {
         if (all(lessThan(xy, p.shownSize)) && all(lessThan(xy, imageSize(target)))) {
             if (onEdge(xy)) {
                 imageStore(target, xy, vec4(0.0));

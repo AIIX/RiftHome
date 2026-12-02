@@ -210,6 +210,12 @@ void drawIcon(QPainter &p, Spatial::FrameControl control, SizeAction size, QPoin
         }
         break;
     }
+    case Spatial::FrameControl::Stereo:
+        // 3D glasses: two lenses and the bridge between them.
+        p.drawRoundedRect(QRectF(at(-22, -8), QSizeF(18 * s, 14 * s)), 4 * s, 4 * s);
+        p.drawRoundedRect(QRectF(at(4, -8), QSizeF(18 * s, 14 * s)), 4 * s, 4 * s);
+        p.drawArc(QRectF(at(-5, -7), QSizeF(10 * s, 8 * s)), 0, 180 * 16);
+        break;
     case Spatial::FrameControl::Minimize:
         // A window going down into a line.
         p.drawRoundedRect(QRectF(at(-14, -16), QSizeF(28 * s, 18 * s)), 3 * s, 3 * s);
@@ -237,7 +243,8 @@ QImage menu(const Menu &state, Theme theme)
     const int w = px(FrameLayout::kButton);
     const int pitch = px(FrameLayout::kButton);
     const int pad = px(FrameLayout::kMenuPadding);
-    const int h = Spatial::kMenuButtons * pitch + 2 * pad;
+    const int buttons = Spatial::menuButtons(state.with3d);
+    const int h = buttons * pitch + 2 * pad;
     QImage image = canvas(w, h);
     QPainter p(&image);
     p.setRenderHint(QPainter::Antialiasing);
@@ -246,11 +253,12 @@ QImage menu(const Menu &state, Theme theme)
     p.setBrush(glassBrush(colours, theme, QRectF(0, 0, w, h), 190, 150));
     p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), (w - 2) / 2.0, (w - 2) / 2.0);
     const float s = pitch / 64.0f * 0.62f; // icon scale: 64 icon units fill 62 % of a button
-    for (int i = 0; i < Spatial::kMenuButtons; ++i) {
-        const Spatial::FrameControl control = Spatial::kMenuOrder[i];
+    for (int i = 0; i < buttons; ++i) {
+        const Spatial::FrameControl control = Spatial::menuControl(i, state.with3d);
         const QPointF c(w / 2.0, pad + (i + 0.5) * pitch);
         const bool on = (control == Spatial::FrameControl::Follow && state.follow) || (control == Spatial::FrameControl::Pin && state.pinned)
-            || (control == Spatial::FrameControl::Keyboard && state.keyboard) || (control == Spatial::FrameControl::Cinema && state.cinema);
+            || (control == Spatial::FrameControl::Keyboard && state.keyboard) || (control == Spatial::FrameControl::Cinema && state.cinema)
+            || (control == Spatial::FrameControl::Stereo && state.stereo);
         const float r = pitch * 0.42f;
         int fill = 0;
         if (on) {
@@ -842,6 +850,16 @@ QImage dock(const Dock &state, Theme theme)
         p.setPen(ink);
         p.setBrush(Qt::NoBrush);
     }
+    // The live view: an eye (the room as it is).
+    if (DockLayout::liveViewShown) {
+        const QPointF c = button(DockItem::LiveView, state.liveView);
+        QPainterPath eye;
+        eye.moveTo(c.x() - 18 * s, c.y());
+        eye.quadTo(QPointF(c.x(), c.y() - 17 * s), QPointF(c.x() + 18 * s, c.y()));
+        eye.quadTo(QPointF(c.x(), c.y() + 17 * s), QPointF(c.x() - 18 * s, c.y()));
+        p.drawPath(eye);
+        p.drawEllipse(c, 6.0 * s, 6.0 * s);
+    }
     // Screenshot: a camera (a body with a raised top, the lens).
     {
         const QPointF c = button(DockItem::Screenshot, false);
@@ -1216,23 +1234,29 @@ QImage label(const QString &text, Theme theme)
     return image;
 }
 
-QImage aspectBar(int lit, int hovered, int pressed, const QString &original, float originalAspect, Theme theme)
+QImage aspectBar(int lit, int colourLit, int hovered, int pressed, const QString &original, float originalAspect, Theme theme)
 {
     // Each shape: its outline (taller or wider at a glance), its name, its ratio. Original: the film's own.
     static const char *const names[Spatial::kAspects] = {"Original", "Classic", "IMAX film", "TV", "Widescreen", "IMAX", "Streaming", "Scope"};
     static const char *const ratios[Spatial::kAspects] = {"", "4:3", "1.43:1", "16:9", "1.85:1", "1.90:1", "2:1", "2.39:1"};
+    static const char *const colourNames[Spatial::kColours] = {"Original", "Vibrant"};
     const Palette colours = palette(theme);
     const int first = px(FrameLayout::kAspectOriginalButton);
     const int cell = px(FrameLayout::kAspectButton);
+    const int gap = px(FrameLayout::kColourGap);
+    const int colourCell = px(FrameLayout::kColourButton);
     const int h = px(FrameLayout::kAspectHeight);
-    QImage image = canvas(first + cell * (Spatial::kAspects - 1), h);
+    const int shapesWidth = first + cell * (Spatial::kAspects - 1);
+    QImage image = canvas(shapesWidth + gap + colourCell * Spatial::kColours, h);
     QPainter p(&image);
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::TextAntialiasing);
-    const QRectF glass(1, 1, image.width() - 2, h - 2);
+    // Two panes of glass: the shapes, and apart from them the colours.
     p.setPen(QPen(colours.rim, 2.0));
-    p.setBrush(glassBrush(colours, theme, glass, 190, 150));
-    p.drawRoundedRect(glass, h * 0.22, h * 0.22);
+    for (const QRectF &glass : {QRectF(1, 1, shapesWidth - 2, h - 2), QRectF(shapesWidth + gap + 1, 1, colourCell * Spatial::kColours - 2, h - 2)}) {
+        p.setBrush(glassBrush(colours, theme, glass, 190, 150));
+        p.drawRoundedRect(glass, h * 0.22, h * 0.22);
+    }
     // Text drawn smaller when too wide for its button (never cut short).
     const auto text = [&p](const QRectF &r, const QString &line, int pixels, QFont::Weight weight) {
         QFont font;
@@ -1245,6 +1269,21 @@ QImage aspectBar(int lit, int hovered, int pressed, const QString &original, flo
         p.setFont(font);
         p.drawText(r, Qt::AlignCenter, line);
     };
+    // A button's state: on solid, pressed a little filled, under the ray outlined (a fill means on).
+    const auto state = [&](const QRectF &r, bool on, bool isPressed, bool isHovered) {
+        const qreal round = r.height() * 0.22;
+        if (on || isPressed) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(withAlpha(colours.highlight, on ? 235 : (theme == Theme::Dark ? 90 : 70)));
+            p.drawRoundedRect(r, round, round);
+        }
+        if (isHovered) {
+            const qreal line = std::max<qreal>(2.0, h * 0.035);
+            p.setPen(QPen(withAlpha(colours.highlight, 230), line));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(r.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0), round, round);
+        }
+    };
     int x = 0;
     for (int i = 0; i < Spatial::kAspects; ++i) {
         const int w = i == 0 ? first : cell;
@@ -1252,19 +1291,7 @@ QImage aspectBar(int lit, int hovered, int pressed, const QString &original, flo
         x += w;
         const bool unknown = i == 0 && (original.isEmpty() || originalAspect <= 0.0f);
         const float aspect = i == 0 ? (unknown ? 16.0f / 9.0f : originalAspect) : Spatial::kAspectValues[i];
-        const qreal round = r.height() * 0.22;
-        // The shape now: solid. Pressed: a little filled. Under the ray: an outline only (a fill means the shape now).
-        if (i == lit || i == pressed) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(withAlpha(colours.highlight, i == lit ? 235 : (theme == Theme::Dark ? 90 : 70)));
-            p.drawRoundedRect(r, round, round);
-        }
-        if (i == hovered) {
-            const qreal line = std::max<qreal>(2.0, h * 0.035);
-            p.setPen(QPen(withAlpha(colours.highlight, 230), line));
-            p.setBrush(Qt::NoBrush);
-            p.drawRoundedRect(r.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0), round, round);
-        }
+        state(r, i == lit, i == pressed, i == hovered);
         const QColor ink = i == lit ? withAlpha(colours.glass, 255) : unknown ? withAlpha(colours.ink, 110) : colours.ink;
         // Its outline: a frame of its shape, all as high (wider ones capped to the button).
         const qreal iconHeight = r.height() * 0.24;
@@ -1279,6 +1306,29 @@ QImage aspectBar(int lit, int hovered, int pressed, const QString &original, flo
              int(h * 0.20), QFont::DemiBold);
         const QString ratio = i == 0 ? (unknown ? QStringLiteral("not known") : original) : QString::fromLatin1(ratios[i]);
         text(QRectF(r.left() + side, r.top() + r.height() * 0.70, r.width() - 2 * side, r.height() * 0.26), ratio, int(h * 0.16), QFont::Normal);
+    }
+    x += gap;
+    for (int i = 0; i < Spatial::kColours; ++i) {
+        const QRectF r(x + 4, 5, colourCell - 8, h - 10);
+        x += colourCell;
+        const int row = Spatial::kAspects + i;
+        state(r, i == colourLit, row == pressed, row == hovered);
+        const QColor ink = i == colourLit ? withAlpha(colours.glass, 255) : colours.ink;
+        // Its swatch: a blue, a green and a hazel dot, muted (the film's own) or vivid.
+        static const QColor muted[3] = {QColor(112, 136, 160), QColor(110, 134, 98), QColor(146, 134, 84)};
+        static const QColor vivid[3] = {QColor(30, 150, 255), QColor(40, 200, 90), QColor(190, 170, 30)};
+        const qreal dot = r.height() * 0.12;
+        for (int d = 0; d < 3; ++d) {
+            p.setPen(QPen(ink, std::max<qreal>(1.0, h * 0.012)));
+            p.setBrush(i == 0 ? muted[d] : vivid[d]);
+            p.drawEllipse(QPointF(r.center().x() + (d - 1) * dot * 2.6, r.top() + r.height() * 0.22), dot, dot);
+        }
+        p.setPen(ink);
+        const qreal side = r.width() * 0.06;
+        text(QRectF(r.left() + side, r.top() + r.height() * 0.40, r.width() - 2 * side, r.height() * 0.30), QString::fromLatin1(colourNames[i]),
+             int(h * 0.20), QFont::DemiBold);
+        text(QRectF(r.left() + side, r.top() + r.height() * 0.70, r.width() - 2 * side, r.height() * 0.26), QStringLiteral("colours"), int(h * 0.16),
+             QFont::Normal);
     }
     return image;
 }

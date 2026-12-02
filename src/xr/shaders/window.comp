@@ -12,7 +12,7 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
-layout(set = 0, binding = 2) uniform sampler2D chroma; // P010's chroma plane (flags 4); else the source again
+layout(set = 0, binding = 2) uniform sampler2D chroma; // P010's or NV12's chroma plane (flags 4, 16); else the source again
 #ifdef OUTPUT_FLOAT
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D target;
 #else
@@ -26,6 +26,10 @@ layout(push_constant) uniform Params {
     float radius; // corner radius in window pixels (0: square)
     uint flags; // 1: opaque format, 4: P010 (luma in source, chroma in chroma; BT.2020 NCL, limited range), 8: the
                 // window's outline: corners rounded by radius, its outermost pixel ring clear (not set: an exact copy)
+    // flags 16: NV12 (luma in source, chroma in chroma: 8-bit, BT.709, limited range; SDR video, a camera's picture)
+    // flags 32: the film's colours made vibrant (vibrant(), by p.vibrance), in the values the layer gets: 64 their
+    // primaries BT.2020 (else BT.709); 128 PQ-encoded, 256 sRGB-encoded, neither linear (1.0 the reference white); 512
+    // SDR (kept within its white)
     uint curve; // Color::DecodeCurve: 0 none, 1 sRGB, 2 power (exponent), 3 PQ, 4 HLG, 5 ST 240, 6 log 100, 7 log 316
     float exponent;
     float gain; // after decoding and the matrix
@@ -35,7 +39,8 @@ layout(push_constant) uniform Params {
     vec4 m2;
     vec2 scale; // window pixels a buffer pixel (a surface shown at another size than its buffer's)
     float yuvMax; // P010: the content's peak, encoded (PQ): the conversion's overshoot at bright edges kept below it
-    float pad;
+    float vibrance; // flags 32: how much (Color::kVibrantAmount)
+    ivec2 crop; // the picture's top-left in the buffer: the part of it the surface shows (wp_viewport's source)
 } p;
 
 vec3 srgbToLinear(vec3 c)
@@ -47,6 +52,14 @@ vec3 linearToSrgb(vec3 c)
 {
     c = clamp(c, 0.0, 1.0);
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+vec3 linearToPq(vec3 y)
+{
+    const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+    const vec3 x = pow(clamp(y, 0.0, 1.0), vec3(m1));
+    return pow((c1 + c2 * x) / (1.0 + c3 * x), vec3(m2));
 }
 
 vec3 pqToLinear(vec3 e)
@@ -89,13 +102,84 @@ vec3 decode(vec3 e)
     }
 }
 
+// Vibrant colours (Color::vibrant, src/color/Vibrance.cpp: the same steps and numbers; 0.35 is kVibrantWarm).
+// Matrices written as their rows: `v * M` is the matrix applied to v.
+const mat3 kBt2020To709 = mat3(1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297);
+const mat3 k709ToBt2020 = mat3(0.6274039, 0.3292830, 0.0433131, 0.0690973, 0.9195404, 0.0113623, 0.0163914, 0.0880133, 0.8955953);
+const mat3 k709ToPanel = mat3(0.7587128, 0.2122001, 0.0290871, 0.0108714, 0.9804495, 0.0086791, 0.0174210, 0.0791179, 0.9034610);
+const mat3 k709ToLms = mat3(0.4122214708, 0.5363325363, 0.0514459929, 0.2119034982, 0.6806995451, 0.1073969566, 0.0883024619, 0.2817188376,
+                            0.6299787005);
+const mat3 kLmsTo709 = mat3(4.0767416621, -3.3077115913, 0.2309699292, -1.2684380046, 2.6097574011, -0.3413193965, -0.0041960863, -0.7034186147,
+                            1.7076147010);
+const mat3 kLmsToLab = mat3(0.2104542553, 0.7936177850, -0.0040720468, 1.9779984951, -2.4285922050, 0.4505937099, 0.0259040371, 0.7827717662,
+                            -0.8086757660);
+const mat3 kLabToLms = mat3(1.0, 0.3963377774, 0.2158037573, 1.0, -0.1055613458, -0.0638541728, 1.0, -0.0894841775, -1.2914855480);
+
+vec3 oklab(vec3 rgb709)
+{
+    const vec3 lms = rgb709 * k709ToLms;
+    return (sign(lms) * pow(abs(lms), vec3(1.0 / 3.0))) * kLmsToLab;
+}
+
+vec3 linear709(vec3 lab)
+{
+    const vec3 l = lab * kLabToLms;
+    return (l * l * l) * kLmsTo709;
+}
+
+bool vibrantShown(vec3 rgb709, bool bt2020, bool sdr)
+{
+    const vec3 g = bt2020 ? rgb709 * k709ToPanel : rgb709;
+    return all(greaterThanEqual(g, vec3(-1e-4))) && (!sdr || all(lessThanEqual(rgb709, vec3(1.0 + 1e-4))));
+}
+
+vec3 vibrant(vec3 rgb, bool bt2020, bool sdr, float amount)
+{
+    const vec3 rgb709 = bt2020 ? rgb * kBt2020To709 : rgb;
+    if (!vibrantShown(rgb709, bt2020, sdr)) {
+        return rgb;
+    }
+    const vec3 lab = oklab(rgb709);
+    const float chroma = length(lab.yz);
+    if (chroma < 1e-6 || lab.x <= 1e-6) {
+        return rgb;
+    }
+    const float hue = mod(degrees(atan(lab.z, lab.y)) + 360.0, 360.0);
+    const float s = chroma / lab.x;
+    const float faint = 0.055 + 0.035 * smoothstep(0.70, 0.90, lab.x); // greys and faint tints (mist, cloud shading) not
+    const float cool = smoothstep(80.0, 100.0, hue) * (1.0 - smoothstep(270.0, 295.0, hue)) // hazel's green-gold to blue
+        * smoothstep(faint, faint + 0.045, s) * (1.0 - smoothstep(0.08, 0.5, s)); // dull ones most
+    const float warm = (hue >= 180.0 ? smoothstep(340.0, 355.0, hue) : 1.0 - smoothstep(65.0, 80.0, hue)) // reds, oranges
+        * smoothstep(0.21, 0.25, s) * (1.0 - smoothstep(0.32, 0.65, s)); // more vivid than skin ever is
+    const float k = 1.0 + amount * smoothstep(0.08, 0.25, lab.x) * (cool + 0.35 * warm); // not near black
+    if (k <= 1.0001) {
+        return rgb;
+    }
+    vec3 out709 = linear709(vec3(lab.x, lab.yz * k));
+    if (!vibrantShown(out709, bt2020, sdr)) {
+        float lo = 1.0;
+        float hi = k;
+        for (int i = 0; i < 6; ++i) {
+            const float mid = 0.5 * (lo + hi);
+            if (vibrantShown(linear709(vec3(lab.x, lab.yz * mid)), bt2020, sdr)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        out709 = linear709(vec3(lab.x, lab.yz * lo));
+    }
+    return bt2020 ? out709 * k709ToBt2020 : out709;
+}
+
 void main()
 {
     const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
     if (xy.x >= p.size.x || xy.y >= p.size.y) {
         return;
     }
-    vec4 c = texelFetch(source, xy, 0);
+    const ivec2 at = xy + p.crop; // the buffer's pixel (a crop of it: its part shown)
+    vec4 c = texelFetch(source, at, 0);
     if ((p.flags & 4u) != 0u) {
         // P010: 10-bit codes in the top of 16-bit words; limited range (Y 64-940, Cb/Cr 64-960 around 512), BT.2020
         // non-constant luminance (Firefox's HDR video): R'G'B' as encoded (PQ), decoded below like any PQ window.
@@ -103,9 +187,18 @@ void main()
         const float y = (c.r * codes - 64.0) / 876.0;
         // Chroma interpolated (one chroma value a 2x2 block made banding and halos in skies), at
         // 4:2:0's sample positions: horizontally with the even luma columns, vertically between two luma rows.
-        const vec2 at = vec2(float(xy.x) * 0.5 + 0.5, float(xy.y) * 0.5 + 0.25) / vec2(textureSize(chroma, 0));
-        const vec2 uv = (textureLod(chroma, at, 0.0).rg * codes - 512.0) / 896.0;
+        const vec2 uvAt = vec2(float(at.x) * 0.5 + 0.5, float(at.y) * 0.5 + 0.25) / vec2(textureSize(chroma, 0));
+        const vec2 uv = (textureLod(chroma, uvAt, 0.0).rg * codes - 512.0) / 896.0;
         c = vec4(clamp(vec3(y + 1.4746 * uv.y, y - 0.16455 * uv.x - 0.57135 * uv.y, y + 1.8814 * uv.x), 0.0, p.yuvMax), 1.0);
+    }
+    if ((p.flags & 16u) != 0u) {
+        // NV12 (SDR video from Firefox's VA-API decoder, a camera's picture): 8-bit, limited range (Y 16-235, Cb/Cr
+        // 16-240 around 128), BT.709; its R'G'B' as encoded, as an 8-bit picture's are. Chroma at 4:2:0's sample
+        // positions, as P010's above.
+        const float y = (c.r * 255.0 - 16.0) / 219.0;
+        const vec2 uvAt = vec2(float(at.x) * 0.5 + 0.5, float(at.y) * 0.5 + 0.25) / vec2(textureSize(chroma, 0));
+        const vec2 uv = (textureLod(chroma, uvAt, 0.0).rg * 255.0 - 128.0) / 224.0;
+        c = vec4(clamp(vec3(y + 1.5748 * uv.y, y - 0.18733 * uv.x - 0.46813 * uv.y, y + 1.8556 * uv.x), 0.0, 1.0), 1.0);
     }
     if ((p.flags & 1u) != 0u) {
         c.a = 1.0;
@@ -123,6 +216,20 @@ void main()
             rgb = linearToSrgb(rgb);
         }
         c.rgb = rgb * c.a;
+    }
+    if ((p.flags & 32u) != 0u && p.vibrance > 0.0 && c.a > 0.0) {
+        // The layer's values to linear light (1.0 the reference white: BT.2408's 203 cd/m² in PQ), made vibrant, back.
+        const bool pq = (p.flags & 128u) != 0u;
+        const bool srgb = (p.flags & 256u) != 0u;
+        const bool sdr = (p.flags & 512u) != 0u;
+        // Its HDR stays HDR (PQ in, PQ out; the layer's description is not touched); a colour not raised keeps its very
+        // values (not decoded and encoded again).
+        const vec3 e = c.rgb / c.a;
+        const vec3 v = srgb ? srgbToLinear(clamp(e, 0.0, 1.0)) : pq ? pqToLinear(clamp(e, 0.0, 1.0)) * (10000.0 / 203.0) : e;
+        const vec3 raised = vibrant(v, (p.flags & 64u) != 0u, sdr, p.vibrance);
+        if (any(notEqual(raised, v))) {
+            c.rgb = (srgb ? linearToSrgb(raised) : pq ? linearToPq(raised * (203.0 / 10000.0)) : raised) * c.a;
+        }
     }
     if ((p.flags & 8u) != 0u) {
         // Signed distance to the window's rounded rectangle, in this image's pixels (window pixels over p.scale);

@@ -29,6 +29,7 @@ enum class DockItem {
     VolumeDown,
     Volume, //!< shows the volume; tap: mute on/off
     VolumeUp,
+    LiveView, //!< the live view: a camera's view of the room, full screen, or back (on the dock with a live source only)
 };
 
 struct DockLayout {
@@ -37,10 +38,16 @@ struct DockLayout {
     static constexpr float kTimeWidth = 0.13f;
     static constexpr float kVolumeWidth = 0.09f;
     static constexpr float kSeparator = 0.03f;
-    static constexpr std::array<DockItem, 13> kItems{DockItem::Home,          DockItem::Keyboard, DockItem::FollowAll,  DockItem::Recline,
-                                                    DockItem::Gamepad,       DockItem::Screenshot, DockItem::Settings, DockItem::Notifications,
-                                                    DockItem::Network,       DockItem::Time,     DockItem::VolumeDown, DockItem::Volume,
-                                                    DockItem::VolumeUp};
+    static constexpr std::array<DockItem, 14> kItems{DockItem::Home,          DockItem::Keyboard, DockItem::FollowAll,  DockItem::Recline,
+                                                    DockItem::Gamepad,       DockItem::LiveView, DockItem::Screenshot, DockItem::Settings,
+                                                    DockItem::Notifications, DockItem::Network,  DockItem::Time,       DockItem::VolumeDown,
+                                                    DockItem::Volume,        DockItem::VolumeUp};
+    //! The live view's button is on the dock (this build shows a live source: set once at start).
+    static inline bool liveViewShown = false;
+    static bool shown(DockItem item)
+    {
+        return item != DockItem::LiveView || liveViewShown;
+    }
 
     static float itemWidth(DockItem item)
     {
@@ -57,7 +64,7 @@ struct DockLayout {
     {
         float w = 2.0f * kPadding + 2.0f * kSeparator;
         for (DockItem item : kItems) {
-            w += itemWidth(item);
+            w += shown(item) ? itemWidth(item) : 0.0f;
         }
         return w;
     }
@@ -70,6 +77,9 @@ struct DockLayout {
     {
         float x = -width() / 2.0f + kPadding;
         for (DockItem i : kItems) {
+            if (!shown(i)) {
+                continue;
+            }
             if (i == DockItem::Network || i == DockItem::VolumeDown) {
                 x += kSeparator;
             }
@@ -85,7 +95,7 @@ struct DockLayout {
     static DockItem itemAt(float px, float py)
     {
         for (DockItem item : kItems) {
-            if (item != DockItem::Time && rect(item).grown(0.004f, 0.01f).contains(px, py)) {
+            if (item != DockItem::Time && shown(item) && rect(item).grown(0.004f, 0.01f).contains(px, py)) {
                 return item;
             }
         }

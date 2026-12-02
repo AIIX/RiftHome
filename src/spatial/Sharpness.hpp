@@ -86,6 +86,17 @@ struct Sharpness {
         return std::clamp(int(std::lround(wanted)), 0, kMaxLevel);
     }
 
+    /*!
+     * The level to show next for a surface @p width x @p height pixels: as nextLevel(), but never a smaller copy it cannot
+     * have (one or two pixels a side are as small as they get): it would be shown at its own size, set back to its own
+     * level, and asked for again the next frame, each time with a swapchain of another size.
+     */
+    static int nextLevel(int level, float wanted, int width, int height)
+    {
+        const int next = nextLevel(level, wanted);
+        return next > 0 && !(shownSize(width, next) < width && shownSize(height, next) < height) ? 0 : next;
+    }
+
     static float scaleOf(int level)
     {
         return level == kUpLevel ? 2.0f : level <= 0 ? 1.0f : std::exp2(-float(level) / float(kStepsAHalving));

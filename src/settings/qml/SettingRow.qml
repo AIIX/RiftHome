@@ -8,6 +8,7 @@ Item {
     property string label
     property string detail
     property color labelColor: app.text
+    property color detailColor: app.subtext
     property bool separator: true
     property bool tappable: false
     default property alias trailing: slot.data
@@ -41,7 +42,7 @@ Item {
             width: parent.width
             visible: row.detail.length > 0
             text: row.detail
-            color: app.subtext
+            color: row.detailColor
             font.pixelSize: 23
             wrapMode: Text.WordWrap
         }

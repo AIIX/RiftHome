@@ -12,6 +12,10 @@ SettingsPage {
         riftSettings.findPhotos()
         if (previewSheet === "rooms")
             roomSheet.openOn(currentRoom.room ? currentRoom.room.group : "riftHome")
+        else if (previewSheet === "video3d")
+            video3dSheet.open()
+        else if (previewSheet === "roomSettings")
+            roomSettingsSheet.open()
     }
 
     component Choice: Rectangle {
@@ -48,21 +52,35 @@ SettingsPage {
         }
     }
 
-    // "HDR" in the corner of a room's picture.
-    component HdrBadge: Rectangle {
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.margins: 8
-        width: 58
+    // In the corner of a room's picture: "HDR" (real light), "Motion" (something in it moves: a 3D room's water,
+    // its sky).
+    component Badge: Rectangle {
+        property alias label: badgeText.text
+        width: badgeText.implicitWidth + 22
         height: 28
         radius: 8
         color: Qt.rgba(0, 0, 0, 0.55)
         Text {
+            id: badgeText
             anchors.centerIn: parent
-            text: "HDR"
             color: "white"
             font.pixelSize: 16
             font.bold: true
+        }
+    }
+    component RoomBadges: Row {
+        property var room: null
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: 8
+        spacing: 6
+        Badge {
+            label: "Motion"
+            visible: !!parent.room && !!parent.room.motion
+        }
+        Badge {
+            label: "HDR"
+            visible: !!parent.room && !!parent.room.hdr
         }
     }
 
@@ -81,16 +99,24 @@ SettingsPage {
             radius: 12
             color: "#000000"
             clip: true
+            Text {
+                anchors.centerIn: parent
+                visible: modelData.path.startsWith("live:")
+                text: "● LIVE"
+                color: "#ff6b6b"
+                font.pixelSize: 26
+                font.bold: true
+            }
             Image {
                 anchors.fill: parent
-                visible: modelData.path.length > 0
-                source: modelData.path.length > 0 ? "image://room/" + modelData.path : ""
+                visible: modelData.path.length > 0 && !modelData.path.startsWith("live:")
+                source: modelData.path.length > 0 && !modelData.path.startsWith("live:") ? "image://room/" + modelData.path : ""
                 sourceSize.width: 360
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
             }
-            HdrBadge {
-                visible: !!modelData.hdr
+            RoomBadges {
+                room: modelData
             }
         }
         Text {
@@ -189,10 +215,15 @@ SettingsPage {
         // short however many wallpapers there are.
         Item {
             id: currentRoom
-            readonly property var room: riftSettings.photos.find(p => p.path === riftSettings.roomPhoto) || null
+            readonly property var room: riftSettings.photos.find(p => p.path === riftSettings.roomPhoto)
+                || riftSettings.experimentalRooms.find(p => p.path === riftSettings.roomPhoto) || null
+            readonly property bool live: riftSettings.roomPhoto.startsWith("live:")
             readonly property string name: riftSettings.roomPhoto.length === 0 ? "None"
+                : live ? (room ? room.name : "Live view")
                 : room ? room.name : riftSettings.roomPhoto.replace(/^.*\//, "").replace(/\.[^.]*$/, "")
             readonly property string kind: riftSettings.roomPhoto.length === 0 ? "No room: darkness around you."
+                : live ? (room && room.kind ? room.kind : "A live picture around you (experimental).")
+                : room && room.scene ? (room.motion ? "A 3D room in real light, with motion." : "A 3D room in real light.")
                 : room && room.hdr ? "HDR panorama, in real light."
                 : room && room.group === "wallpapers" ? "A desktop wallpaper."
                 : room && room.group === "yours" ? "Your picture."
@@ -208,16 +239,24 @@ SettingsPage {
                 radius: 14
                 color: "#000000"
                 clip: true
+                Text {
+                    anchors.centerIn: parent
+                    visible: currentRoom.live
+                    text: "● LIVE"
+                    color: "#ff6b6b"
+                    font.pixelSize: 30
+                    font.bold: true
+                }
                 Image {
                     anchors.fill: parent
-                    visible: riftSettings.roomPhoto.length > 0
-                    source: riftSettings.roomPhoto.length > 0 ? "image://room/" + riftSettings.roomPhoto : ""
+                    visible: riftSettings.roomPhoto.length > 0 && !currentRoom.live
+                    source: riftSettings.roomPhoto.length > 0 && !currentRoom.live ? "image://room/" + riftSettings.roomPhoto : ""
                     sourceSize.width: 360
                     fillMode: Image.PreserveAspectCrop
                     asynchronous: true
                 }
-                HdrBadge {
-                    visible: !!currentRoom.room && !!currentRoom.room.hdr
+                RoomBadges {
+                    room: currentRoom.room
                 }
             }
             Column {
@@ -243,10 +282,20 @@ SettingsPage {
                     wrapMode: Text.WordWrap
                     bottomPadding: 12
                 }
-                PillButton {
-                    text: "Change room"
-                    primary: true
-                    onClicked: roomSheet.openOn(currentRoom.room ? currentRoom.room.group : "riftHome")
+                Row {
+                    spacing: 12
+                    PillButton {
+                        text: "Change room"
+                        primary: true
+                        onClicked: roomSheet.openOn(currentRoom.room ? currentRoom.room.group : "riftHome")
+                    }
+                    // An experimental part's settings (its camera's, for the live view and its window): in a sheet of
+                    // their own.
+                    PillButton {
+                        visible: riftSettings.experimentalPart.length > 0
+                        text: "Camera settings"
+                        onClicked: roomSettingsSheet.open()
+                    }
                 }
             }
         }
@@ -262,7 +311,7 @@ SettingsPage {
         }
         SettingRow {
             // A 360-degree room turned for a better view.
-            visible: riftSettings.roomPhoto.length > 0
+            visible: riftSettings.roomPhoto.length > 0 && !currentRoom.live
             label: "Turn"
             detail: riftSettings.roomTurn === 0 ? "As taken" : Math.abs(riftSettings.roomTurn) + "° " + (riftSettings.roomTurn > 0 ? "right" : "left")
             ValueSlider {
@@ -431,6 +480,38 @@ SettingsPage {
             }
         }
     }
+    // HDR10+ and Dolby Vision films (mpv started from Rift Home): the headset's brightness follows each scene's light as
+    // the film was graded, instead of measuring the picture. A switch, to compare.
+    Card {
+        heading: "HDR video"
+        SettingRow {
+            label: "Scene brightness"
+            detail: riftSettings.scenePeaks ? "HDR10+ and Dolby Vision films in mpv: the headset follows each scene's brightness as the film was graded. Changes at once."
+                                            : "Off: the headset measures each film's brightness itself. Changes at once."
+            separator: false
+            Toggle {
+                checked: riftSettings.scenePeaks
+                onToggled: on => riftSettings.scenePeaks = on
+            }
+        }
+    }
+    // Video in 3D: its setup in a sheet of its own (a runtime and a model); each window's menu then has 3D.
+    Card {
+        heading: "3D video"
+        SettingRow {
+            label: "2D video in 3D"
+            detail: video3dSetup.summary
+            separator: false
+            PillButton {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "3D setup"
+                onClicked: video3dSheet.open()
+            }
+        }
+    }
+    Video3dSheet {
+        id: video3dSheet
+    }
     // The lens test, as Oculus' "Adjust Your Lenses": lines to make sharp by where the headset sits and the lens slider.
     Card {
         heading: "Lenses"
@@ -488,7 +569,7 @@ SettingsPage {
         id: roomSheet
         property string group: "riftHome"
         readonly property var rooms: (group === "riftHome" ? [{ path: "", name: "None", group: "riftHome" }] : [])
-            .concat(riftSettings.photos.filter(p => p.group === group))
+            .concat(group === "experimental" ? riftSettings.experimentalRooms : riftSettings.photos.filter(p => p.group === group))
         function openOn(kind) {
             group = kind || "riftHome"
             riftSettings.findPhotos() // pictures added since the page opened
@@ -507,6 +588,7 @@ SettingsPage {
                     model: [{ group: "riftHome", label: "Rift Home" },
                         { group: "yours", label: "Yours" },
                         { group: "wallpapers", label: "Desktop wallpapers" }]
+                        .concat(riftSettings.experimentalRooms.length > 0 ? [{ group: "experimental", label: "Experimental" }] : [])
                     delegate: PillButton {
                         required property var modelData
                         text: modelData.label
@@ -529,7 +611,9 @@ SettingsPage {
         Text {
             width: parent.width
             height: 58
-            text: roomSheet.group === "yours"
+            text: roomSheet.group === "experimental"
+                ? "Experimental rooms, on for this Rift Home only. Tap one to try it; its options are under Room settings."
+                : roomSheet.group === "yours"
                 ? "Your pictures go in " + riftSettings.userRoomsName + " and show here at once (Add your own opens it). A 2:1 panorama surrounds you; any other picture becomes a room in front of you."
                 : roomSheet.group === "wallpapers"
                 ? (roomSheet.rooms.length > 0 ? "This computer's desktop wallpapers: tap one to see it around you. A wallpaper becomes a room in front of you, its colours all around."
@@ -573,6 +657,32 @@ SettingsPage {
                     modelData: cell.modelData.add ? { path: "-", name: "" } : cell.modelData
                 }
             }
+        }
+    }
+    // An experimental room's own settings (the build's part, loaded while the sheet is open), scrolling when tall.
+    Sheet {
+        id: roomSettingsSheet
+        width: 1150
+        title: "Camera settings"
+        Flickable {
+            width: parent.width
+            height: Math.min(contentHeight, 640)
+            contentHeight: roomSettingsPart.height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+            Loader {
+                id: roomSettingsPart
+                width: parent.width - 20
+                active: roomSettingsSheet.visible
+                source: riftSettings.experimentalPart
+            }
+        }
+        PillButton {
+            anchors.right: parent.right
+            text: "Done"
+            primary: true
+            onClicked: roomSettingsSheet.close()
         }
     }
     Text {

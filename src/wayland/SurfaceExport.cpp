@@ -11,6 +11,7 @@
 #include "xr/LayerBridge.hpp"
 
 #include <drm_fourcc.h>
+#include <algorithm>
 #include <cmath>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
@@ -180,8 +181,39 @@ void SurfaceExport::publishCurrent()
             }
         }
     }
+    // The buffer's part the surface shows (wp_viewport's source): Firefox crops its video so while it is scrolled partly
+    // out of the page (shown whole, it was squeezed into the part left).
+    if (m_surface->current.transform == WL_OUTPUT_TRANSFORM_NORMAL && handoff->width > 0 && handoff->height > 0) {
+        wlr_fbox source{};
+        wlr_surface_get_buffer_source_box(m_surface, &source);
+        const int x0 = std::clamp(int(std::lround(source.x)), 0, handoff->width);
+        const int y0 = std::clamp(int(std::lround(source.y)), 0, handoff->height);
+        const int x1 = std::clamp(int(std::lround(source.x + source.width)), x0, handoff->width);
+        const int y1 = std::clamp(int(std::lround(source.y + source.height)), y0, handoff->height);
+        if (x1 > x0 && y1 > y0 && (x0 > 0 || y0 > 0 || x1 < handoff->width || y1 < handoff->height)) {
+            handoff->cropX = x0;
+            handoff->cropY = y0;
+            handoff->cropWidth = x1 - x0;
+            handoff->cropHeight = y1 - y0;
+        }
+    }
+    static const bool logCrops = qEnvironmentVariableIsSet("RIFT_HOME_LOG_CROPS");
+    if (const QRect crop(handoff->cropX, handoff->cropY, handoff->cropWidth, handoff->cropHeight); logCrops && crop != m_crop) {
+        m_crop = crop;
+        qCInfo(lcSurface).noquote() << "surface" << m_id << "shows" << (crop.isEmpty() ? QStringLiteral("all of its")
+                                                                         : QStringLiteral("%1x%2 at %3,%4 of its").arg(crop.width()).arg(crop.height()).arg(crop.x()).arg(crop.y()))
+                                    << QStringLiteral("%1x%2 buffer").arg(handoff->width).arg(handoff->height);
+    }
     handoff->plan = Color::planLayer(color, Graphics::pixelKind(handoff->drmFormat), Color::untaggedTransfer());
     handoff->alpha = Graphics::hasAlpha(handoff->drmFormat);
+    if (handoff->plan.hdr.transfer == Color::LayerTransfer::Pq) {
+        // The scene's light from the film's own metadata (HDR10+, Dolby Vision: an mpv Rift Home follows), with each frame.
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(m_surface->resource), &pid, nullptr, nullptr);
+        const Server::SceneLight light = m_server.scenePeak(pid);
+        handoff->plan.hdr.sceneMaxNits = light.maxNits;
+        handoff->plan.hdr.sceneAverageNits = light.averageNits;
+    }
 
     if (m_server.explicitSync) {
         wlr_linux_drm_syncobj_surface_v1_state *state = wlr_linux_drm_syncobj_v1_get_surface_state(m_surface);

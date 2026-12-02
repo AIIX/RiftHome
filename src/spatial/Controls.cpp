@@ -17,10 +17,12 @@ constexpr std::array<const char *, kControllerInputs> kInputNames{"leftPrimary",
 constexpr std::array<const char *, kControllerInputs> kInputLabels{"X", "Y", "☰", "Left stick", "Left grip", "A", "B", "Right stick", "Right grip"};
 constexpr std::array<const char *, kButtonActions> kNames{"home",     "dock",          "leftClick", "rightClick",    "middleClick",
                                                           "keyboard", "screenshot",    "recline",   "followAll",     "gameMode",
-                                                          "settings", "notifications", "volumeUp",  "volumeDown",    "mute"};
+                                                          "settings", "notifications", "volumeUp",  "volumeDown",    "mute",
+                                                          "liveView"};
 constexpr std::array<const char *, kButtonActions> kLabels{"Home",     "Dock",          "Left click",  "Right click",  "Middle click",
                                                            "Keyboard", "Screenshot",    "Recline",     "Follow all",   "Game mode",
-                                                           "Settings", "Notifications", "Volume up",   "Volume down",  "Mute"};
+                                                           "Settings", "Notifications", "Volume up",   "Volume down",  "Mute",
+                                                           "Camera view"};
 
 bool isGrip(ControllerInput input)
 {

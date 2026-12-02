@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 // SPDX-License-Identifier: Apache-2.0
 #include "app/AppLauncher.hpp"
+#include "app/MpvWatcher.hpp"
 #include "app/Chromium.hpp"
 #include "app/Command.hpp"
 #include "app/FirefoxPrefs.hpp"
@@ -493,6 +494,16 @@ void AppLauncher::launch(const QString &command, std::function<void(qint64)> onS
         prepareFirefox(line, env, firefoxJournal);
     }
     prepareMpv(line);
+    // mpv's control socket: its HDR10+ scene peaks reach its windows' HDR layers (MpvWatcher).
+    QString mpvSocket;
+    if (m_mpvWatcher) {
+        const QString socket = m_mpvWatcher->newSocketPath();
+        const QString withSocket = withMpvSocket(line, socket);
+        if (withSocket != line) {
+            line = withSocket;
+            mpvSocket = socket;
+        }
+    }
     if (Chromium::isChromium(command)) {
         prepareChromium(line, env);
         if (m_scalePerSurface) {
@@ -524,8 +535,11 @@ void AppLauncher::launch(const QString &command, std::function<void(qint64)> onS
             setrlimit(RLIMIT_NOFILE, &g_appFileLimit);
         }
     });
-    connect(process, &QProcess::started, this, [process, program, log, onStarted] {
+    connect(process, &QProcess::started, this, [this, process, program, log, onStarted, mpvSocket] {
         qCInfo(lcApp).noquote() << "started" << program << "pid" << process->processId() << "log" << log;
+        if (!mpvSocket.isEmpty() && m_mpvWatcher) {
+            m_mpvWatcher->watch(mpvSocket);
+        }
         if (onStarted) {
             onStarted(process->processId());
         }

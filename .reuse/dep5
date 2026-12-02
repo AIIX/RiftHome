@@ -36,3 +36,8 @@ Files: docs/images/*.png
 Copyright: 2026 Aditya Mehra <aix.m@outlook.com>
 License: CC-BY-4.0
 Comment: Screenshots of Rift Home for the documentation (private details blurred).
+
+Files: third_party/onnxruntime/include/*.h
+Copyright: Microsoft Corporation
+License: MIT
+Comment: ONNX Runtime 1.29's C API headers, unchanged (see third_party/onnxruntime/README.md).

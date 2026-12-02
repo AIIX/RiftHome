@@ -1,0 +1,55 @@
+#version 450
+// SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+// SPDX-License-Identifier: Apache-2.0
+// A window's 3D (Video3d): one eye's picture of a 2D window, from a picture it showed and the shift between the eyes its
+// depth gives (Video3d::Parallax: a share of the picture's width; at the depth's size, enlarged here bilinearly). Each
+// eye takes half of it, one each way: its pixel's colour that far along its row, between the two pixels there (the
+// values as they are: sRGB, PQ or linear alike).
+// OUTPUT_FLOAT: 16-bit float images, else 8-bit ones.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#ifdef OUTPUT_FLOAT
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D picture;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D eye;
+#else
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D picture;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D eye;
+#endif
+layout(set = 0, binding = 2, std430) readonly buffer Shift {
+    float shift[]; // shiftSize, rows packed
+} s;
+
+layout(push_constant) uniform Params {
+    ivec2 pictureSize; // the picture in the image (its top-left part)
+    ivec2 copySize; // what is written: the picture, and the column and row repeating its edge beyond it
+    ivec2 shiftSize;
+    float share; // of the shift, this eye's: -0.5 the left eye (its colours from the right), 0.5 the right eye
+} p;
+
+float shiftAt(ivec2 c)
+{
+    const ivec2 q = clamp(c, ivec2(0), p.shiftSize - 1);
+    return s.shift[q.y * p.shiftSize.x + q.x];
+}
+
+void main()
+{
+    const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= p.copySize.x || c.y >= p.copySize.y) {
+        return;
+    }
+    const ivec2 at = min(c, p.pictureSize - 1); // the edge's column and row: the edge's pixels again
+    // The shift here: the depth's pixels around this one's centre, bilinearly (it changes smoothly: Parallax).
+    const vec2 d = (vec2(at) + 0.5) / vec2(p.pictureSize) * vec2(p.shiftSize) - 0.5;
+    const ivec2 d0 = ivec2(floor(d));
+    const vec2 t = d - vec2(d0);
+    const float shift = mix(mix(shiftAt(d0), shiftAt(d0 + ivec2(1, 0)), t.x), mix(shiftAt(d0 + ivec2(0, 1)), shiftAt(d0 + ivec2(1, 1)), t.x), t.y);
+    // Its colour: that far left along its row, between the two pixels there.
+    const float x = float(at.x) - p.share * shift * float(p.pictureSize.x);
+    const int x0 = int(floor(x));
+    const float tx = x - float(x0);
+    const vec4 a = imageLoad(picture, ivec2(clamp(x0, 0, p.pictureSize.x - 1), at.y));
+    const vec4 b = imageLoad(picture, ivec2(clamp(x0 + 1, 0, p.pictureSize.x - 1), at.y));
+    imageStore(eye, c, mix(a, b, tx));
+}

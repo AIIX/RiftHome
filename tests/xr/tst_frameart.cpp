@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 // SPDX-License-Identifier: Apache-2.0
+#include "spatial/WindowFrame.hpp"
 #include "xr/FrameArt.hpp"
 
 #include <QtTest>
@@ -126,25 +127,59 @@ private Q_SLOTS:
         QVERIFY2(b - t < pb - pt, "smaller letters than a line that fits");
     }
 
-    //! Cinema mode's row of shapes: the frame's size, the selected shape lit (it differs from none selected).
+    //! Cinema mode's row of shapes and, apart, the film's colours: the frame's size, the selected shape lit (it differs
+    //! from none selected), the chosen colours lit.
     void aspectRow()
     {
-        const QImage none = FrameArt::aspectBar(-1, -1, -1, QString(), 0.0f, FrameArt::Theme::Dark);
-        const QImage film = FrameArt::aspectBar(0, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
-        QVERIFY(std::abs(none.width() - int(std::lround((0.12f + 7 * 0.092f) * FrameArt::kPixelsPerUnit))) <= 8);
+        const QImage none = FrameArt::aspectBar(-1, -1, -1, -1, QString(), 0.0f, FrameArt::Theme::Dark);
+        const QImage film = FrameArt::aspectBar(0, -1, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
+        QVERIFY(std::abs(none.width() - int(std::lround((0.12f + 7 * 0.092f + 0.024f + 2 * 0.092f) * FrameArt::kPixelsPerUnit))) <= 12);
         QCOMPARE(film.size(), none.size());
         QVERIFY(film != none);
         // Hovered is an outline: it differs from not hovered, and from lit.
-        const QImage hovered = FrameArt::aspectBar(-1, 7, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
-        const QImage lit = FrameArt::aspectBar(7, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
-        QVERIFY(hovered != lit && hovered != FrameArt::aspectBar(-1, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark));
+        const QImage hovered = FrameArt::aspectBar(-1, -1, 7, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
+        const QImage lit = FrameArt::aspectBar(7, -1, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
+        QVERIFY(hovered != lit && hovered != FrameArt::aspectBar(-1, -1, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark));
         // Inside the hovered button, just within its left edge (past the outline, before its icon and words): the glass,
         // not a fill (a fill means lit).
         const int scopeLeft = int(std::lround(0.12f * FrameArt::kPixelsPerUnit)) + 6 * int(std::lround(0.092f * FrameArt::kPixelsPerUnit));
         const QPoint inside(scopeLeft + 13, lit.height() / 2);
         QVERIFY(lit.pixelColor(inside).lightness() > hovered.pixelColor(inside).lightness() + 60);
+        // The colours: Vibrant lit is filled where Original lit is not, and the gap between the panes is clear.
+        const int vibrantLeft = scopeLeft + int(std::lround(0.092f * FrameArt::kPixelsPerUnit)) + int(std::lround(0.024f * FrameArt::kPixelsPerUnit))
+            + int(std::lround(0.092f * FrameArt::kPixelsPerUnit));
+        const QImage original = FrameArt::aspectBar(7, 0, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
+        const QImage vibrant = FrameArt::aspectBar(7, 1, -1, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark);
+        const QPoint vibrantInside(vibrantLeft + 13, lit.height() / 2);
+        QVERIFY(vibrant.pixelColor(vibrantInside).lightness() > original.pixelColor(vibrantInside).lightness() + 60);
+        const QPoint gap(scopeLeft + int(std::lround(0.092f * FrameArt::kPixelsPerUnit)) + int(std::lround(0.012f * FrameArt::kPixelsPerUnit)), lit.height() / 2);
+        QCOMPARE(vibrant.pixelColor(gap).alpha(), 0);
         if (const QString dir = qEnvironmentVariable("RIFT_HOME_ART_DIR"); !dir.isEmpty()) {
-            FrameArt::aspectBar(0, 3, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark).save(dir + QStringLiteral("/aspects.png")); // to look at
+            FrameArt::aspectBar(0, 1, 3, -1, QStringLiteral("2.39:1"), 2.39f, FrameArt::Theme::Dark).save(dir + QStringLiteral("/aspects.png")); // to look at
+        }
+    }
+
+    //! The window menu: one button a row; the 3D one only once 3D is set up (a row shorter without it), lit when on.
+    void menuWith3dOnlyWhenSetUp()
+    {
+        FrameArt::Menu without;
+        FrameArt::Menu with;
+        with.with3d = true;
+        const QImage a = FrameArt::menu(without, FrameArt::Theme::Dark);
+        const QImage b = FrameArt::menu(with, FrameArt::Theme::Dark);
+        QCOMPARE(a.width(), b.width());
+        QVERIFY(std::abs(b.height() - a.height() - int(std::lround(RiftHome::Spatial::FrameLayout::kButton * FrameArt::kPixelsPerUnit))) <= 1); // a button
+        // On: the 3D button (the sixth) filled with the highlight.
+        FrameArt::Menu on = with;
+        on.stereo = true;
+        const QImage lit = FrameArt::menu(on, FrameArt::Theme::Dark);
+        const int pitch = b.height() - a.height();
+        const int pad = (b.height() - RiftHome::Spatial::kMenuButtons * pitch) / 2;
+        const QPoint centre(b.width() / 2 + pitch / 3, pad + int(5.5 * pitch)); // inside its circle, off its icon
+        QVERIFY(lit.pixelColor(centre).lightness() > b.pixelColor(centre).lightness() + 60);
+        if (const QString dir = qEnvironmentVariable("RIFT_HOME_ART_DIR"); !dir.isEmpty()) {
+            a.save(dir + QStringLiteral("/menu.png")); // to look at
+            lit.save(dir + QStringLiteral("/menu-3d-on.png"));
         }
     }
 

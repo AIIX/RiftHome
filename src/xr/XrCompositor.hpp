@@ -6,6 +6,7 @@
 #include "xr/FrameArt.hpp"
 
 #include <QImage>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <string>
 #include <vector>
 
 namespace RiftHome::Xr
@@ -46,6 +48,16 @@ public:
         float environmentAngle = 135.0f;
         float environmentDistance = 4.75f; //!< metres to the environment (a room-sized sphere; 0: infinitely far)
         float roomBrightness = 1.0f; //!< the environment's light (Settings), 0.2..1
+        //! The camera's options (settings' "liveRoom" group), for its live view (experimental).
+        QJsonObject liveRoom;
+        //! Apps whose windows open their first time at a width (metres; 0: their own) and following the user.
+        struct AppWindow {
+            std::string appId;
+            float widthMeters = 0.0f;
+            bool follow = false;
+            float distanceMeters = 0.0f;
+        };
+        std::vector<AppWindow> appWindows;
         //! Picture quality (Settings, display.composition): the runtime's picture, percent of the panel's pixels a side;
         //! windows' copies are made to match it (Spatial::Sharpness::targetDensity).
         int pictureQuality = 165;
@@ -58,6 +70,13 @@ public:
         bool use24Hour = true; //!< the dock's clock
         float windowCurve = 0.5f; //!< how much the arrangement curves around the user (Settings): 1 around, 0 flat
         Spatial::ButtonMap buttons = Spatial::ButtonMap::defaults(); //!< what the controllers' buttons do (Settings)
+        //! Video in 3D set up (Settings' 3D setup: the runtime available and its model downloaded): windows' menus offer
+        //! 3D. Its runtime ("tensorrt", "onnxruntime") and its model's file.
+        bool video3dReady = false;
+        QString video3dRuntime;
+        QString video3dModel;
+        float video3dStrength = 0.02f; //!< how deep a 2D video is made (Video3d::depthStrength: Settings' 3D setup)
+        bool video3dRounder = false; //!< its look: rounder (Parallax::rounder), else classic (Settings' 3D setup)
         int settingsApp = -1; //!< the Settings app's index in apps: the dock's gear starts it, or brings its window in front
         //! The virtual keyboard shows by itself when an app focuses a text field (else only from the window menu).
         bool keyboardShowOnTextField = true;
@@ -130,6 +149,7 @@ public:
         FrameArt::Theme frameTheme = FrameArt::Theme::Dark;
         bool keyboardShowOnTextField = true;
         QString environment; //!< the room's photo (a change rebuilds the room off the frame loop)
+        QJsonObject liveRoom; //!< a live room's options (experimental)
         float roomBrightness = 1.0f;
         float cinemaRoomLight = 0.15f;
         float roomTurnDegrees = 0.0f;
@@ -139,6 +159,11 @@ public:
         bool use24Hour = true;
         float windowCurve = 0.5f;
         Spatial::ButtonMap buttons = Spatial::ButtonMap::defaults();
+        bool video3dReady = false; //!< as Options'
+        QString video3dRuntime;
+        QString video3dModel;
+        float video3dStrength = 0.02f;
+        bool video3dRounder = false;
     };
     //! Safe from any thread: taken by the XR thread before its next frame.
     void applySettings(const LiveSettings &settings);

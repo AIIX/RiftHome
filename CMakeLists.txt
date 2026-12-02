@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.25)
-project(RiftHome VERSION 0.1.1 LANGUAGES C CXX)
+project(RiftHome VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,6 +62,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 add_library(rift_color STATIC
     src/color/ColorDescription.cpp
     src/color/Primaries.cpp
+    src/color/Vibrance.cpp
     src/graphics/PixelFormat.cpp
     src/graphics/RadianceHdr.cpp
 )
@@ -69,9 +70,26 @@ target_include_directories(rift_color PUBLIC src)
 target_link_libraries(rift_color PUBLIC Qt6::Core PkgConfig::WAYLAND_PROTOCOLS PkgConfig::LIBDRM)
 
 # Windows in the room: pure geometry and placement rules, tested on their own.
-add_library(rift_spatial STATIC src/spatial/SpatialLayout.cpp src/spatial/WindowFrame.cpp src/spatial/VirtualKeyboard.cpp src/spatial/Controls.cpp)
+add_library(rift_spatial STATIC src/spatial/SpatialLayout.cpp src/spatial/WindowFrame.cpp src/spatial/VirtualKeyboard.cpp src/spatial/Controls.cpp
+    src/spatial/LiveView.cpp)
 target_include_directories(rift_spatial PUBLIC src)
 target_link_libraries(rift_spatial PUBLIC Qt6::Core)
+
+# Video in 3D: the depth models offered and the runtimes found (Settings' 3D setup, and the windows' 3D), and the
+# model at work on TensorRT or ONNX Runtime: built against their headers (third_party/), their libraries loaded only
+# when the user has them (dlopen), so neither is needed to build or run.
+find_package(Threads REQUIRED)
+add_library(rift_video3d STATIC src/video3d/Video3d.cpp src/video3d/DepthRunner.cpp src/video3d/OnnxRuntimeRunner.cpp
+                                src/video3d/TensorRtRunner.cpp src/video3d/DepthWorker.cpp src/video3d/Stereo3d.cpp)
+target_include_directories(rift_video3d PUBLIC src)
+target_include_directories(rift_video3d SYSTEM PRIVATE third_party/tensorrt/include third_party/tensorrt/cuda third_party/onnxruntime/include)
+target_link_libraries(rift_video3d PUBLIC Qt6::Core Threads::Threads ${CMAKE_DL_LIBS})
+# Rooms with a 3D scene: .riftroom packages (a ZIP of room.json, sky.hdr, scene.glb), glTF read and animated, made
+# ready for the GPU off the frame loop; no Vulkan, tested on its own (Settings reads the packages' names too).
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
+add_library(rift_room STATIC src/xr/RoomScene.cpp src/xr/RoomPackage.cpp)
+target_include_directories(rift_room PUBLIC src)
+target_link_libraries(rift_room PUBLIC rift_color Qt6::Core Qt6::Gui PkgConfig::ZLIB)
 
 # The handoff between the Wayland and XR threads: plain C++, no wlroots, no OpenXR.
 add_library(rift_bridge STATIC src/xr/LayerBridge.cpp)
@@ -97,6 +115,18 @@ add_custom_command(
     COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/resample_rgba16f.spv.h ${RESAMPLE_SHADER}
     DEPENDS ${RESAMPLE_SHADER}
     COMMENT "Compiling the resample shader")
+# A window's 3D (video in 3D): its picture made small for the depth model, and the right eye's picture from its depth.
+set(VIDEO3D_PROBE_SHADER ${CMAKE_SOURCE_DIR}/src/xr/shaders/video3d_probe.comp)
+set(VIDEO3D_WARP_SHADER ${CMAKE_SOURCE_DIR}/src/xr/shaders/video3d_warp.comp)
+add_custom_command(
+    OUTPUT ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${SHADER_OUT}/video3d_probe_rgba16f.spv.h ${SHADER_OUT}/video3d_warp_rgba8.spv.h
+           ${SHADER_OUT}/video3d_warp_rgba16f.spv.h
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -o ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${VIDEO3D_PROBE_SHADER}
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/video3d_probe_rgba16f.spv.h ${VIDEO3D_PROBE_SHADER}
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -o ${SHADER_OUT}/video3d_warp_rgba8.spv.h ${VIDEO3D_WARP_SHADER}
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/video3d_warp_rgba16f.spv.h ${VIDEO3D_WARP_SHADER}
+    DEPENDS ${VIDEO3D_PROBE_SHADER} ${VIDEO3D_WARP_SHADER}
+    COMMENT "Compiling the 3D video shaders")
 # The controllers in the room (Rift Home's own models): a vertex and a fragment shader.
 add_custom_command(
     OUTPUT ${SHADER_OUT}/controller_vert.spv.h ${SHADER_OUT}/controller_frag.spv.h
@@ -104,18 +134,37 @@ add_custom_command(
     COMMAND ${GLSLC} -fshader-stage=frag -mfmt=c -O -o ${SHADER_OUT}/controller_frag.spv.h ${CMAKE_SOURCE_DIR}/src/xr/shaders/controller.frag
     DEPENDS ${CMAKE_SOURCE_DIR}/src/xr/shaders/controller.vert ${CMAKE_SOURCE_DIR}/src/xr/shaders/controller.frag
     VERBATIM)
+# A room's 3D scene (standard glTF): a vertex and a fragment shader.
+add_custom_command(
+    OUTPUT ${SHADER_OUT}/scene_vert.spv.h ${SHADER_OUT}/scene_frag.spv.h
+    COMMAND ${GLSLC} -fshader-stage=vert -mfmt=c -O -o ${SHADER_OUT}/scene_vert.spv.h ${CMAKE_SOURCE_DIR}/src/xr/shaders/scene.vert
+    COMMAND ${GLSLC} -fshader-stage=frag -mfmt=c -O -o ${SHADER_OUT}/scene_frag.spv.h ${CMAKE_SOURCE_DIR}/src/xr/shaders/scene.frag
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/xr/shaders/scene.vert ${CMAKE_SOURCE_DIR}/src/xr/shaders/scene.frag
+    VERBATIM)
 add_custom_target(rift_shaders DEPENDS ${SHADER_OUT}/window_rgba8.spv.h ${SHADER_OUT}/window_rgba16f.spv.h
                                        ${SHADER_OUT}/resample_rgba8.spv.h ${SHADER_OUT}/resample_rgba16f.spv.h
-                                       ${SHADER_OUT}/controller_vert.spv.h ${SHADER_OUT}/controller_frag.spv.h)
+                                       ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${SHADER_OUT}/video3d_probe_rgba16f.spv.h
+                                       ${SHADER_OUT}/video3d_warp_rgba8.spv.h ${SHADER_OUT}/video3d_warp_rgba16f.spv.h
+                                      
+                                       ${SHADER_OUT}/controller_vert.spv.h ${SHADER_OUT}/controller_frag.spv.h
+                                       ${SHADER_OUT}/scene_vert.spv.h ${SHADER_OUT}/scene_frag.spv.h)
 
 # The OpenXR session on RiftLinux's runtime.
-add_library(rift_xr STATIC src/xr/XrCompositor.cpp src/xr/XrInput.cpp src/xr/FrameArt.cpp src/xr/VirtualGamepad.cpp src/xr/RuntimeApps.cpp
-            src/xr/ControllerModel.cpp src/xr/ControllerRenderer.cpp src/xr/ViewShot.cpp)
+add_library(rift_xr STATIC src/xr/XrCompositor.cpp src/xr/LiveRoom.cpp src/xr/LiveSurround.cpp src/xr/XrInput.cpp src/xr/FrameArt.cpp src/xr/VirtualGamepad.cpp src/xr/RuntimeApps.cpp
+            src/xr/ControllerModel.cpp src/xr/ControllerRenderer.cpp src/xr/SceneRenderer.cpp src/xr/ViewShot.cpp)
 add_dependencies(rift_xr rift_shaders)
 target_include_directories(rift_xr PRIVATE third_party/openxr ${SHADER_OUT})
 # OpenXR and Vulkan structures start as {TYPE}, the rest zeroed on purpose.
 target_compile_options(rift_xr PRIVATE -Wno-missing-field-initializers)
-target_link_libraries(rift_xr PUBLIC rift_bridge rift_spatial Qt6::Gui PkgConfig::OPENXR PkgConfig::VULKAN PkgConfig::LIBDRM ${CMAKE_DL_LIBS})
+target_link_libraries(rift_xr PUBLIC rift_bridge rift_spatial rift_room rift_video3d Qt6::Gui PkgConfig::OPENXR PkgConfig::VULKAN PkgConfig::LIBDRM ${CMAKE_DL_LIBS})
+
+# A room package seen from its eyes' place as Rift Home draws it, to a PNG (any Vulkan device, lavapipe too): for
+# checking rooms against their author's renders at the desk. Not installed.
+add_executable(rift-home-room-view tools/room-view/RoomView.cpp src/xr/SceneRenderer.cpp)
+add_dependencies(rift-home-room-view rift_shaders)
+target_include_directories(rift-home-room-view PRIVATE src ${SHADER_OUT})
+target_compile_options(rift-home-room-view PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(rift-home-room-view PRIVATE rift_room rift_spatial PkgConfig::VULKAN)
 
 # Wayland server on wlroots.
 add_library(rift_wayland STATIC
@@ -155,13 +204,17 @@ target_compile_options(rift_gpu PRIVATE -Wno-missing-field-initializers) # Vulka
 add_executable(rift-home
     src/app/main.cpp
     src/app/AppLauncher.cpp
+    src/app/MpvWatcher.cpp
+    src/app/MediaPause.cpp
     src/app/AppCatalog.cpp
     src/app/NotificationServer.cpp
     src/app/ControlsService.cpp
     src/app/HeadsetService.cpp
     src/app/BusForwarder.cpp
 )
-target_link_libraries(rift-home PRIVATE rift_wayland rift_xr rift_gpu Qt6::DBus)
+target_link_libraries(rift-home PRIVATE rift_wayland rift_xr rift_gpu rift_video3d Qt6::DBus)
+# Rift Home's script for mpv: written to the user's mpv scripts folder at start (MpvWatcher, installMpvScript).
+qt_add_resources(rift-home mpv_script PREFIX "/mpv" BASE data/mpv FILES data/mpv/rift-home.lua)
 target_compile_definitions(rift-home PRIVATE PROJECT_VERSION_STRING="${PROJECT_VERSION}")
 
 # Settings: a Qt Quick app shown in Rift Home as a window; system settings through nmcli, pactl and
@@ -171,10 +224,10 @@ find_package(Qt6 6.11 COMPONENTS Quick QuickControls2 Network DBus)
 pkg_check_modules(POLKIT_AGENT IMPORTED_TARGET polkit-agent-1)
 if(Qt6Quick_FOUND AND Qt6QuickControls2_FOUND)
     file(GLOB SETTINGS_QML RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/settings/qml/*.qml)
-    qt_add_executable(rift-home-settings src/settings/main.cpp src/settings/Backends.cpp src/settings/Authentication.cpp src/graphics/RadianceHdr.cpp)
+    qt_add_executable(rift-home-settings src/settings/main.cpp src/settings/Backends.cpp src/settings/Authentication.cpp src/settings/Video3dSetup.cpp)
     qt_add_resources(rift-home-settings settings_qml PREFIX "/qml" BASE src/settings/qml FILES ${SETTINGS_QML})
     target_include_directories(rift-home-settings PRIVATE src)
-    target_link_libraries(rift-home-settings PRIVATE rift_spatial Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Network Qt6::DBus)
+    target_link_libraries(rift-home-settings PRIVATE rift_spatial rift_room rift_video3d Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Network Qt6::DBus)
     if(POLKIT_AGENT_FOUND)
         target_compile_definitions(rift-home-settings PRIVATE RIFT_HOME_POLKIT)
         target_link_libraries(rift-home-settings PRIVATE PkgConfig::POLKIT_AGENT)
@@ -186,9 +239,19 @@ enable_testing()
 add_executable(tst_layerplan tests/color/tst_layerplan.cpp)
 target_link_libraries(tst_layerplan PRIVATE rift_color Qt6::Test)
 add_test(NAME tst_layerplan COMMAND tst_layerplan)
+add_executable(tst_vibrance tests/color/tst_vibrance.cpp)
+target_link_libraries(tst_vibrance PRIVATE rift_color Qt6::Test)
+add_test(NAME tst_vibrance COMMAND tst_vibrance)
 add_executable(tst_spatial tests/spatial/tst_spatial.cpp)
 target_link_libraries(tst_spatial PRIVATE rift_spatial Qt6::Test)
 add_test(NAME tst_spatial COMMAND tst_spatial)
+add_executable(tst_video3d tests/video3d/tst_video3d.cpp)
+target_link_libraries(tst_video3d PRIVATE rift_video3d Qt6::Gui Qt6::Test)
+add_test(NAME tst_video3d COMMAND tst_video3d)
+add_executable(tst_liveroom tests/xr/tst_liveroom.cpp src/xr/LiveRoom.cpp src/xr/LiveSurround.cpp)
+target_include_directories(tst_liveroom PRIVATE src)
+target_link_libraries(tst_liveroom PRIVATE Qt6::Gui Qt6::Test)
+add_test(NAME tst_liveroom COMMAND tst_liveroom)
 add_executable(tst_hdr tests/graphics/tst_hdr.cpp)
 target_link_libraries(tst_hdr PRIVATE rift_color Qt6::Test)
 add_test(NAME tst_hdr COMMAND tst_hdr)
@@ -226,6 +289,28 @@ add_executable(tst_frameart tests/xr/tst_frameart.cpp src/xr/FrameArt.cpp)
 target_include_directories(tst_frameart PRIVATE src)
 target_link_libraries(tst_frameart PRIVATE rift_spatial Qt6::Gui Qt6::Test)
 add_test(NAME tst_frameart COMMAND tst_frameart)
+add_executable(tst_room tests/xr/tst_room.cpp)
+target_link_libraries(tst_room PRIVATE rift_room Qt6::Test)
+target_compile_definitions(tst_room PRIVATE RIFT_HOME_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME tst_room COMMAND tst_room)
+# A room's scene drawn on a real Vulkan device (lavapipe will do; skipped without one).
+add_executable(tst_scenerender tests/xr/tst_scenerender.cpp src/xr/SceneRenderer.cpp)
+add_dependencies(tst_scenerender rift_shaders)
+target_include_directories(tst_scenerender PRIVATE src ${SHADER_OUT})
+target_compile_options(tst_scenerender PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(tst_scenerender PRIVATE rift_room rift_spatial PkgConfig::VULKAN Qt6::Test)
+add_test(NAME tst_scenerender COMMAND tst_scenerender)
+add_executable(tst_resample tests/xr/tst_resample.cpp)
+add_dependencies(tst_resample rift_shaders)
+target_include_directories(tst_resample PRIVATE src ${SHADER_OUT})
+target_compile_options(tst_resample PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(tst_resample PRIVATE PkgConfig::VULKAN Qt6::Test)
+add_test(NAME tst_resample COMMAND tst_resample)
+add_executable(tst_mpv tests/app/tst_mpv.cpp src/app/MpvWatcher.cpp)
+target_include_directories(tst_mpv PRIVATE src)
+target_compile_definitions(tst_mpv PRIVATE RIFT_HOME_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(tst_mpv PRIVATE rift_gpu Qt6::Test)
+add_test(NAME tst_mpv COMMAND tst_mpv)
 add_executable(tst_keyboard tests/spatial/tst_keyboard.cpp)
 target_link_libraries(tst_keyboard PRIVATE rift_spatial Qt6::Test)
 add_test(NAME tst_keyboard COMMAND tst_keyboard)
@@ -282,6 +367,11 @@ target_link_libraries(riftlinux-openxr-hdr-test PRIVATE PkgConfig::OPENXR ${CMAK
 # check at desktop login, the user documentation. The desktop entries are the work tree's templates pointed at the
 # installed commands.
 include(GNUInstallDirs)
+# Experimental parts kept out of releases (their folder is not published): built only where they are.
+if(EXISTS ${CMAKE_SOURCE_DIR}/src/experimental/CMakeLists.txt)
+    add_subdirectory(src/experimental)
+endif()
+
 install(TARGETS rift-home RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET rift-home-settings)
     install(TARGETS rift-home-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

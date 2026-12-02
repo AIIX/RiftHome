@@ -73,6 +73,33 @@ setting, not Rift Home's. Use it at your own judgement. Set it so that it is in 
 runtime start, for example with a line `__GL_4718a5=0` in `/etc/environment` (read at every login), then log in
 again. If you do not play long videos, you can ignore this.
 
+## 3D video does not start
+
+- **A 2D video stays flat and the hint says "Not a 3D film".** Converting 2D video needs the 3D setup. In Settings,
+  Display & Room, 3D setup, choose a runtime that is installed and download a model, then select it with Use. 3D films
+  play in 3D without it.
+- **TensorRT is greyed out.** TensorRT needs an NVIDIA graphics card and TensorRT 11 (`libnvinfer` and
+  `libnvonnxparser`, version 11) on the system's library path. Install it from your distribution's packages or from
+  NVIDIA's TensorRT download. If you use NVIDIA's archive, add its `lib` folder to a file in `/etc/ld.so.conf.d` and
+  run `sudo ldconfig`.
+- **"TensorRT's builder libraries are not on the system's library path".** NVIDIA's archive contains libraries that
+  can only be found by their file names. Link them into `/usr/lib`, replacing `/opt/tensorrt` with your TensorRT
+  folder:
+
+  ```sh
+  sudo ln -s /opt/tensorrt/lib/libnvinfer_builder_resource_*.so.11.* /usr/lib/
+  ```
+
+- **ONNX Runtime is greyed out, or the sheet says it runs on the CPU.** Install ONNX Runtime 1.17 or newer with
+  graphics card support. On Arch and CachyOS, that is `onnxruntime-cuda` for an NVIDIA card, which also needs cuDNN
+  (the `cudnn` package). A build without graphics card support runs on the processor and is far too slow for video.
+- **The first start takes about a minute.** TensorRT prepares a model for your graphics card the first time it uses
+  it. The result is kept in `~/.cache/rift-home/video3d`, so later starts take seconds.
+- **The 3D effect lags behind the film or does not appear.** The graphics card is too slow for the model. Choose a
+  smaller model (Depth Anything V2 Small), or use TensorRT on an NVIDIA card.
+- **A download stops with "did not match the release".** The file was damaged in transfer or has changed on the
+  server. Download it again, and if it keeps failing, choose another model.
+
 ## Logs and how to report a bug
 
 Rift Home writes its logs to `~/.local/state/rift-home/logs/`. Settings, About shows the Rift Home version and RiftLinux's version.

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "app/AppCatalog.hpp"
 #include "app/AppLauncher.hpp"
+#include "app/MediaPause.hpp"
+#include "app/MpvWatcher.hpp"
 #include "app/Chromium.hpp"
 #include "app/FirefoxPrefs.hpp"
 #include "app/GpuProfile.hpp"
@@ -12,7 +14,9 @@
 #include "spatial/VirtualKeyboard.hpp"
 #include "wayland/Server.hpp"
 #include "xr/LayerBridge.hpp"
+#include "xr/LiveRoom.hpp"
 #include "xr/XrCompositor.hpp"
+#include "video3d/Video3d.hpp"
 
 #include <QCommandLineParser>
 #include <QGuiApplication>
@@ -30,12 +34,18 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QProcess>
+
+#include <optional>
 #include <QStandardPaths>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUrl>
 
 #include <linux/input-event-codes.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -168,7 +178,7 @@ void endOwnBusServices()
     }
 }
 
-RiftHome::Xr::XrCompositor::LiveSettings liveSettings(const QJsonObject &settings)
+RiftHome::Xr::XrCompositor::LiveSettings liveSettings(const QJsonObject &settings, const QString &fallbackRoom = {})
 {
     const auto group = [&](const char *name) {
         return settings.value(QLatin1String(name)).toObject();
@@ -180,6 +190,13 @@ RiftHome::Xr::XrCompositor::LiveSettings liveSettings(const QJsonObject &setting
     live.environment = group("room").value(QStringLiteral("photo")).toString();
     live.roomBrightness = float(std::clamp(group("room").value(QStringLiteral("brightness")).toDouble(1.0), 0.2, 1.0));
     live.roomTurnDegrees = float(std::clamp(group("room").value(QStringLiteral("turn")).toDouble(0.0), -180.0, 180.0));
+    live.liveRoom = group("liveRoom");
+    // A camera is no room any more (its live view is full screen, from the dock): settings that still have one as the
+    // room show the room chosen before it (else the default room).
+    if (RiftHome::Xr::isLiveRoom(live.environment)) {
+        const QString before = live.liveRoom.value(QStringLiteral("roomBefore")).toString();
+        live.environment = !before.isEmpty() && QFileInfo::exists(before) ? before : fallbackRoom;
+    }
     // The controllers' rays: colour, thickness, hidden while still.
     const QJsonObject pointer = group("pointer");
     const QString colour = pointer.value(QStringLiteral("colour")).toString();
@@ -199,13 +216,62 @@ RiftHome::Xr::XrCompositor::LiveSettings liveSettings(const QJsonObject &setting
     // The room in cinema mode: off, dim (a quarter was not dim enough) or soft.
     const QString cinemaRoom = group("cinema").value(QStringLiteral("room")).toString();
     live.cinemaRoomLight = cinemaRoom == QLatin1String("dark") ? 0.0f : cinemaRoom == QLatin1String("soft") ? 0.4f : 0.15f;
+    // Video in 3D: set up (its runtime here, its model downloaded), else the windows' menus have no 3D. Looked at here,
+    // off the frame loop: the runtime's library loads once (only when one is chosen and its model is there).
+    const QJsonObject video3d = group("video3d");
+    live.video3dReady = RiftHome::Video3d::ready(video3d);
+    if (live.video3dReady) {
+        live.video3dRuntime = video3d.value(QStringLiteral("runtime")).toString();
+        live.video3dModel = RiftHome::Video3d::modelPath(*RiftHome::Video3d::depthModel(video3d.value(QStringLiteral("model")).toString()));
+    }
+    live.video3dStrength = RiftHome::Video3d::depthStrength(video3d.value(QStringLiteral("depth")).toString());
+    live.video3dRounder = video3d.value(QStringLiteral("look")).toString() == QLatin1String("rounder");
     return live;
+}
+
+/*!
+ * Started in the idle class (a background program's: CachyOS' ananicy puts sshd's children there, SCHED_IDLE, nice 16,
+ * idle disk access): a VR compositor's frames, its apps' (they inherit it) and its 3D waited behind every other program,
+ * frames late at random. Back to the normal class, before any thread is made (they inherit it). Says what it did (empty:
+ * nothing to do).
+ */
+QString leaveIdleScheduling()
+{
+    if (sched_getscheduler(0) != SCHED_IDLE) {
+        return {};
+    }
+    sched_param normal{};
+    if (sched_setscheduler(0, SCHED_OTHER, &normal) != 0) {
+        return QStringLiteral("Rift Home runs in the idle CPU class (SCHED_IDLE) and could not leave it: frames may come late");
+    }
+    // Its nice value and disk access as a normal program's, where allowed (else as they were: the class is what counts).
+    const bool niceSet = getpriority(PRIO_PROCESS, 0) <= 0 || setpriority(PRIO_PROCESS, 0, 0) == 0;
+    constexpr int kIoprioWhoProcess = 1;
+    constexpr int kIoprioClassBestEffort = 2;
+    syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, (kIoprioClassBestEffort << 13) | 4);
+    return QStringLiteral("Rift Home started in the idle CPU class (SCHED_IDLE, a background program's): now the normal one%1")
+        .arg(niceSet ? QString() : QStringLiteral(" (its nice value stays %1)").arg(getpriority(PRIO_PROCESS, 0)));
 }
 
 } // namespace
 
 int main(int argc, char **argv)
 {
+    // SIGTERM and SIGINT stop Rift Home through the server's event loop (a signal file descriptor), which works only
+    // while every thread blocks them: blocked here, before any thread exists (Qt's, D-Bus'), so all inherit it. A thread
+    // made earlier took the signal with its default action: Rift Home killed outright, nothing saved, a live room's
+    // camera left streaming. Programs it starts get a clean mask (AppLauncher).
+    {
+        sigset_t stopping;
+        sigemptyset(&stopping);
+        sigaddset(&stopping, SIGTERM);
+        sigaddset(&stopping, SIGINT);
+        pthread_sigmask(SIG_BLOCK, &stopping, nullptr);
+    }
+    // (Also before any thread exists: they inherit the class.)
+    if (const QString scheduling = leaveIdleScheduling(); !scheduling.isEmpty()) {
+        qInfo("%s", qPrintable(scheduling));
+    }
     RiftHome::App::AppLauncher::raiseFileLimit(); // clients' dmabufs: one or more files each
     // A GUI application only for the fonts of the window frame's labels (drawn into images): no window system, and
     // apps started from Rift Home get their own QT_QPA_PLATFORM (AppLauncher).
@@ -309,8 +375,31 @@ int main(int argc, char **argv)
     const QCommandLineOption restoreFirefoxOption(
         QStringLiteral("restore-firefox-profiles"),
         QStringLiteral("Only put the user's Firefox profiles (and Chromium-based browsers' title bar setting) back where Rift Home ended without doing so (run at desktop login), then exit."));
-    parser.addOptions({testTypeOption, keyboardShowOption, restoreFirefoxOption});
+    const QCommandLineOption experimentalOption(
+        QStringLiteral("experimental"),
+        QStringLiteral("Experimental features to turn on, a comma list (also RIFT_HOME_EXPERIMENTAL). Without it none is shown."),
+        QStringLiteral("features"));
+    parser.addOptions({testTypeOption, keyboardShowOption, restoreFirefoxOption, experimentalOption});
     parser.process(app);
+    {
+        // Experimental features: only those asked for exist for the user, in Rift Home and (through the environment)
+        // in Settings.
+        QStringList features;
+        for (const QString &list : {qEnvironmentVariable("RIFT_HOME_EXPERIMENTAL"), parser.value(experimentalOption)}) {
+            for (const QString &feature : list.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                if (!features.contains(feature.trimmed())) {
+                    features << feature.trimmed();
+                }
+            }
+        }
+        RiftHome::Xr::setExperimentalFeatures(features);
+        if (features.isEmpty()) {
+            qunsetenv("RIFT_HOME_EXPERIMENTAL");
+        } else {
+            qputenv("RIFT_HOME_EXPERIMENTAL", features.join(QLatin1Char(',')).toUtf8());
+            qInfo("experimental features on: %s", qPrintable(features.join(QStringLiteral(", "))));
+        }
+    }
     if (parser.isSet(restoreFirefoxOption)) {
         // After a crash or power loss mid-session: before the desktop's own Firefox starts with Rift Home's preferences.
         const int waiting = RiftHome::App::FirefoxPrefs::restoreAll();
@@ -420,6 +509,8 @@ int main(int argc, char **argv)
             }
         }
     }
+    // What plays, paused while the live view shows (set once the mpvs are followed, below).
+    std::function<void(bool)> pauseMedia;
     // The XR side: buffers go back to the Wayland thread through the event loop.
     std::unique_ptr<RiftHome::Xr::LayerBridge> bridge;
     if (parser.isSet(xrOption)) {
@@ -428,8 +519,8 @@ int main(int argc, char **argv)
                 server.releaseBuffer(token);
             }, Qt::QueuedConnection);
         });
-        bridge->setInputHandler([&server, &apps, &appLauncher, &settingsCommand, &notifications, volumeCommand](const RiftHome::Xr::PointerEvent &event) {
-            QMetaObject::invokeMethod(&server, [&server, &apps, &appLauncher, &settingsCommand, &notifications, volumeCommand, event] {
+        bridge->setInputHandler([&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, volumeCommand](const RiftHome::Xr::PointerEvent &event) {
+            QMetaObject::invokeMethod(&server, [&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, volumeCommand, event] {
                 using Type = RiftHome::Xr::PointerEvent::Type;
                 const QString sink = QStringLiteral("@DEFAULT_AUDIO_SINK@");
                 switch (event.type) {
@@ -467,6 +558,14 @@ int main(int argc, char **argv)
                     if (notifications) {
                         notifications->dismiss(event.button);
                     }
+                    return;
+                case Type::MediaPause:
+                case Type::MediaResume:
+                    // The live view starts or ends: what plays pauses, and the windows (not shown) stop drawing.
+                    if (pauseMedia) {
+                        pauseMedia(event.type == Type::MediaPause);
+                    }
+                    server.holdFrames(event.type == Type::MediaPause);
                     return;
                 default:
                     server.handleXrInput(event);
@@ -639,17 +738,22 @@ int main(int argc, char **argv)
                 file.commit();
             }
         }
-        const RiftHome::Xr::XrCompositor::LiveSettings live = liveSettings(settings);
+        const QString defaultRoom = xrOptions.environment; // --xr-environment: offered in Settings whatever room is chosen
+        const RiftHome::Xr::XrCompositor::LiveSettings live = liveSettings(settings, defaultRoom);
         server.setAppScale(appScaleOf(settings));
+        server.setScenePeaksOn(settings.value(QStringLiteral("video")).toObject().value(QStringLiteral("scenePeaks")).toBool(true));
         // The runtime's picture as it starts with Rift Home (rift-home-start.sh and the runtime's start below read the same).
         xrOptions.pictureQuality = std::clamp(settings.value(QStringLiteral("display")).toObject().value(QStringLiteral("composition")).toInt(165), 165, 200);
-        const QString defaultRoom = xrOptions.environment; // --xr-environment: offered in Settings whatever room is chosen
         xrOptions.keyboardShowOnTextField = live.keyboardShowOnTextField;
         xrOptions.frameTheme = live.frameTheme;
         xrOptions.environment = live.environment;
+        xrOptions.liveRoom = live.liveRoom;
         // A chosen room whose file has gone (deleted, moved, an uninstalled wallpaper): the default room, not darkness.
-        // "None" (no room) is an empty path and stays dark.
-        if (!xrOptions.environment.isEmpty() && !QFileInfo::exists(xrOptions.environment)) {
+        // "None" (no room) is an empty path and stays dark. A camera is no room (its live view is full screen, from the dock).
+        if (RiftHome::Xr::isLiveRoom(xrOptions.environment)) {
+            qWarning("room %s is a camera, no room: the default room %s instead", qPrintable(xrOptions.environment), qPrintable(defaultRoom));
+            xrOptions.environment = defaultRoom;
+        } else if (!xrOptions.environment.isEmpty() && !QFileInfo::exists(xrOptions.environment)) {
             qWarning("room %s is no longer there: the default room %s instead", qPrintable(xrOptions.environment), qPrintable(defaultRoom));
             xrOptions.environment = defaultRoom;
         }
@@ -662,6 +766,11 @@ int main(int argc, char **argv)
         xrOptions.use24Hour = live.use24Hour;
         xrOptions.windowCurve = live.windowCurve;
         xrOptions.buttons = live.buttons;
+        xrOptions.video3dReady = live.video3dReady;
+        xrOptions.video3dRuntime = live.video3dRuntime;
+        xrOptions.video3dModel = live.video3dModel;
+        xrOptions.video3dStrength = live.video3dStrength;
+        xrOptions.video3dRounder = live.video3dRounder;
         // The Settings app finds Rift Home's settings and Rift Home itself (to leave it) through these.
         qputenv("RIFT_HOME_STATE_DIR", QFileInfo(stateDir).absoluteFilePath().toUtf8());
         qputenv("RIFT_HOME_PID", QByteArray::number(QCoreApplication::applicationPid()));
@@ -700,6 +809,18 @@ int main(int argc, char **argv)
                                        RiftHome::App::settingsIcon(128)});
             xrOptions.settingsApp = 0;
             settingsCommand = settingsApp;
+        }
+        // Then the programs of the experimental features asked for, where they were built.
+        int extraAt = xrOptions.settingsApp == 0 ? 1 : 0;
+        for (const RiftHome::Xr::ExperimentalApp &extra : RiftHome::Xr::experimentalApps()) {
+            const QString program = QCoreApplication::applicationDirPath() + QLatin1Char('/') + extra.program;
+            if (extra.widthMeters > 0.0f || extra.follows) {
+                xrOptions.appWindows.push_back({extra.id.toStdString(), extra.widthMeters, extra.follows, extra.distanceMeters});
+            }
+            if (QFileInfo::exists(program)) {
+                apps.insert(apps.begin() + extraAt++, {extra.id + QStringLiteral(".desktop"), extra.name, program, QString(), extra.icon ? extra.icon(128) : QImage()});
+                std::printf("launcher: %s (experimental)\n", qPrintable(extra.name));
+            }
         }
         for (const RiftHome::App::AppEntry &app : apps) {
             xrOptions.apps.push_back({app.name, app.icon, QString(app.id).remove(QStringLiteral(".desktop"))});
@@ -755,6 +876,12 @@ int main(int argc, char **argv)
                 }
                 process->setProcessEnvironment(env);
                 process->setProcessChannelMode(QProcess::ForwardedChannels);
+                // A clean signal mask (Rift Home blocks SIGTERM/SIGINT for its own threads): stopped by SIGTERM like any.
+                process->setChildProcessModifier([] {
+                    sigset_t none;
+                    sigemptyset(&none);
+                    sigprocmask(SIG_SETMASK, &none, nullptr);
+                });
                 QObject::connect(process, &QProcess::finished, &server, [&server, &runtime, process, steamvr](int code) {
                     qWarning("runtime: riftlinux-runtime ended (%d)", code);
                     if (!*steamvr) {
@@ -839,7 +966,7 @@ int main(int argc, char **argv)
         QObject::connect(watcher, &QFileSystemWatcher::directoryChanged, &server, reload);
         QObject::connect(watcher, &QFileSystemWatcher::fileChanged, &server, reload);
         auto applied = std::make_shared<QJsonObject>(settings);
-        QObject::connect(debounce, &QTimer::timeout, &server, [watcher, applied, &server, &xr, &appLauncher, &withProfile, &refreshXResources] {
+        QObject::connect(debounce, &QTimer::timeout, &server, [watcher, applied, defaultRoom, &server, &xr, &appLauncher, &withProfile, &refreshXResources] {
             if (!watcher->files().contains(settingsFile) && QFileInfo::exists(settingsFile)) {
                 watcher->addPath(settingsFile); // replaced by a new file: follow it again
             }
@@ -851,8 +978,9 @@ int main(int argc, char **argv)
             const QJsonObject now = QJsonDocument::fromJson(file.readAll()).object();
             if (now != *applied) {
                 *applied = now;
-                xr->applySettings(liveSettings(now));
+                xr->applySettings(liveSettings(now, defaultRoom));
                 server.setAppScale(appScaleOf(now));
+                server.setScenePeaksOn(now.value(QStringLiteral("video")).toObject().value(QStringLiteral("scenePeaks")).toBool(true));
                 if (appLauncher) {
                     appLauncher->setAppScale(server.options().appScale, server.scalesPerSurface());
                     appLauncher->setOwnData(withProfile || now.value(QStringLiteral("apps")).toObject().value(QStringLiteral("ownData")).toBool(true));
@@ -881,6 +1009,34 @@ int main(int argc, char **argv)
     }
     RiftHome::App::AppLauncher launcher({server.socketName(), logDir, isolatedXdg});
     appLauncher = &launcher;
+    // The mpvs shown here: their scenes' light (HDR10+, Dolby Vision) goes with their windows' HDR layers to the runtime.
+    // One started here gets its control socket on the command line; any other (Stremio's external player, a file
+    // manager's) from Rift Home's script for mpv, put in the user's mpv scripts folder (data/mpv/rift-home.lua).
+    RiftHome::App::MpvWatcher mpvWatcher;
+    QObject::connect(&mpvWatcher, &RiftHome::App::MpvWatcher::scenePeakChanged, &server, [&server](qint64 pid, float maxNits, float averageNits) {
+        server.setScenePeak(pid, maxNits, averageNits);
+    });
+    launcher.setMpvWatcher(&mpvWatcher);
+    RiftHome::App::MediaPause mediaPause(&mpvWatcher);
+    pauseMedia = [&mediaPause](bool pause) {
+        pause ? mediaPause.pause() : mediaPause.resume();
+    };
+    // The user's own folder, and Rift Home's own app settings' (apps started with "Use my own app data" off read theirs).
+    if (QFile script(QStringLiteral(":/mpv/rift-home.lua")); script.open(QIODevice::ReadOnly)) {
+        const QByteArray text = script.readAll();
+        QStringList configHomes{QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)};
+        if (!isolatedXdg.isEmpty()) {
+            configHomes << isolatedXdg + QStringLiteral("/config");
+        }
+        QSet<QString> folders;
+        for (const QString &configHome : std::as_const(configHomes)) {
+            folders.insert(RiftHome::App::mpvScriptsFolder(qEnvironmentVariable("MPV_HOME"), configHome, QDir::homePath()));
+        }
+        for (const QString &folder : std::as_const(folders)) {
+            RiftHome::App::installMpvScript(folder, text);
+        }
+    }
+    mpvWatcher.followEveryMpv(server.socketName());
     launcher.setX11Display(server.x11Display());
     launcher.setGpuProfile(gpu);
     launcher.setAppScale(server.options().appScale, server.scalesPerSurface());
@@ -1016,6 +1172,14 @@ int main(int argc, char **argv)
                                                                     : QJsonArray();
             QTimer::singleShot(1500, &launcher, [&launcher, &apps, ids] {
                 for (const QJsonValue &id : ids) {
+                    // A live room's own window app (the camera's) opens with its room's "view" "window" only, never
+                    // again by itself: reopened in another view it held the camera the room itself watches.
+                    const auto windowApps = RiftHome::Xr::experimentalApps();
+                    if (std::any_of(windowApps.begin(), windowApps.end(), [&](const RiftHome::Xr::ExperimentalApp &a) {
+                            return !a.windowOf.isEmpty() && (id.toString() == a.id || id.toString() == a.id + QStringLiteral(".desktop"));
+                        })) {
+                        continue;
+                    }
                     for (const RiftHome::App::AppEntry &app : apps) {
                         if (app.id == id.toString()) {
                             qInfo("reopening %s (open when Rift Home last ended)", qPrintable(app.name));
@@ -1142,6 +1306,53 @@ int main(int argc, char **argv)
             }
         });
     }
+    // RIFT_HOME_TEST_SCROLL=<seconds>:<pixels> (desk checks): then every window scrolled by that much (positive: down
+    // the page), in steps over half a second, from its middle.
+    if (const QStringList scroll = qEnvironmentVariable("RIFT_HOME_TEST_SCROLL").split(QLatin1Char(':')); scroll.size() == 2) {
+        const double total = scroll[1].toDouble();
+        for (int step = 0; step <= 10; ++step) {
+            QTimer::singleShot(int(scroll[0].toDouble() * 1000) + step * 50, &server, [&server, total, step] {
+                for (const auto &[id, width, height, scale] : server.mappedWindowSizes()) {
+                    RiftHome::Xr::PointerEvent e;
+                    e.timeMs = uint32_t(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
+                    e.windowId = id;
+                    e.x = width / 2.0;
+                    e.y = height / 2.0;
+                    e.type = RiftHome::Xr::PointerEvent::Type::Motion;
+                    server.handleXrInput(e);
+                    e.type = step < 10 ? RiftHome::Xr::PointerEvent::Type::Axis : RiftHome::Xr::PointerEvent::Type::AxisStop;
+                    e.axisY = total / 10.0;
+                    server.handleXrInput(e);
+                }
+            });
+        }
+    }
+    // RIFT_HOME_TEST_HOVER=<ms> (desk checks): the pointer over every window's middle, moving a little, then off them, by
+    // turns every <ms>: what a hand on a controller does (a video page shows its controls, hides them again).
+    if (const int hoverMs = qEnvironmentVariableIntValue("RIFT_HOME_TEST_HOVER"); hoverMs > 0) {
+        auto *hover = new QTimer(&server);
+        auto turn = std::make_shared<int>(0);
+        QObject::connect(hover, &QTimer::timeout, &server, [&server, turn] {
+            const bool over = (++*turn % 2) == 1;
+            RiftHome::Xr::PointerEvent e;
+            e.timeMs = uint32_t(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
+            if (!over) {
+                e.type = RiftHome::Xr::PointerEvent::Type::Leave;
+                server.handleXrInput(e);
+                return;
+            }
+            for (const auto &[id, width, height, scale] : server.mappedWindowSizes()) {
+                e.windowId = id;
+                e.type = RiftHome::Xr::PointerEvent::Type::Motion;
+                for (int step = 0; step < 3; ++step) {
+                    e.x = width / 2.0 + 10.0 * step;
+                    e.y = height / 2.0;
+                    server.handleXrInput(e);
+                }
+            }
+        });
+        hover->start(hoverMs);
+    }
     QObject::connect(&server, &Server::quitRequested, &app, stop);
     if (const int seconds = parser.value(quitAfterOption).toInt(); seconds > 0) {
         QTimer::singleShot(seconds * 1000, &app, [stop] {
@@ -1151,6 +1362,7 @@ int main(int argc, char **argv)
     }
 
     const int result = app.exec();
+    pauseMedia = nullptr; // its MediaPause goes before the bridge
     launcher.terminateAll();
     // The XR thread first, then the handoff; the server unlocks whatever is still locked.
     xr.reset();

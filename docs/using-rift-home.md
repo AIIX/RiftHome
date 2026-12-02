@@ -34,6 +34,7 @@ When you point near a window's edge, its controls appear around it. Pull the tri
 | | Pin | Anchors the window in the room. Press again to free it. |
 | | Size | Steps through maximised, full screen and back to normal. |
 | | Cinema | Shows this window alone as a large screen with the room dimmed. Press again to leave. |
+| | 3D | Plays a 3D film in this window in 3D, or converts its 2D video to 3D once the 3D setup is done. Press again to turn it off. See [3D video](#3d-video). |
 | | Minimise | Hides the window. It keeps running. Home's running apps bring it back. |
 | | Close | Closes the window. |
 | Right of the window | Tilt bar | Tilts and turns the window. Point at the bar (or hold the trigger on it) and use the thumbstick: up and down tilt, left and right turn. It goes up to 60 degrees each way. |
@@ -121,22 +122,37 @@ full width, narrower ones its full height, so you can switch back and forth and 
 row is there for mpv only: another app's window (a browser, Stremio, a game) does not have its video's shape, so for
 those use the resize button.
 
-The resize button at the top-right corner still gives the screen any size and shape, up to 7680x4320 pixels (8K). The
-scale handle at the bottom-right corner makes the screen larger or smaller in the room without changing its pixels.
+Two more buttons follow the shapes, set slightly apart, and change the film's colours. **Original** shows the colours
+as the film has them. **Vibrant** makes blues, cyans, greens and the green-gold of hazel eyes more vivid and gives
+reds and oranges a slight lift, without changing brightness. Skin tones, greys and purples are left alone, and HDR
+films stay HDR. Rift Home remembers the choice for mpv, so the next film opens the same way. See [Apps](apps.md#mpv)
+for details.
 
-For the best picture: the screen in the film's shape at the film's own pixels (the row does that), then as large as
-you like with the scale handle (a larger screen gets more of the headset's pixels), and Picture quality at 200 percent
-(Settings, Display & Room). More pixels than the film has (the resize button towards 8K) make the player enlarge the
-film: smoother, but no detail the film does not have.
+### 3D video
 
-Until Rift Home is restarted, it remembers where you put each app's cinema screen and how wide it was: the next cinema
-of that app comes back there, a film in mpv in its own shape. A game from Steam (an X11 app) keeps the shape of its own
-screen; use the scale handle to make it larger.
+Every window's menu has a **3D** button. Press it on a window that is playing video:
+
+- **3D films**, with their two pictures side by side or one above the other, are detected within about a second, and
+  each eye sees its own picture. A hint tells you which layout was found. Nothing needs to be set up for this.
+- **Other video** is converted to 3D once the 3D setup is done (Settings, Display & Room, 3D setup; see
+  [Settings](settings.md#3d-video)). A depth model estimates how far away each part of the picture is, and Rift Home
+  renders a separate view for each eye. This is experimental: objects can look like flat cut-outs, edges can show
+  halos, and the result is not the same as a real 3D film. Without the setup, a hint says so and the video stays
+  2D.
+
+3D applies to the window's video. In a browser, that means the video and not the page around it. It stays on until
+you press 3D again or close the window. The depth and look settings are in the 3D setup and take effect while the
+film plays.
+
+The first time TensorRT uses a model, a hint says it is preparing the model for your graphics card. This takes about
+a minute and happens only once. If 3D cannot start, a hint explains why (see
+[Troubleshooting](troubleshooting.md#3d-video-does-not-start)).
 
 ### Window places
 
 Rift Home remembers where each app's window was, how large and how it was turned, and puts it back the next time
-the app opens.
+the app opens. If another window now stands in front of that place, for example Stremio's window where mpv usually
+plays its films, it steps aside while the new window is open and comes back when it closes.
 
 ## Home and the launcher
 
@@ -187,7 +203,14 @@ in), **Mountain sunset** and **Night sky**. They are in `/usr/share/rift-home/ro
 opens that folder. Two kinds work:
 
 - a **2:1 panorama** (a full 360-degree picture, twice as wide as it is high) surrounds you;
-- **any other picture** becomes a room in front of you, with its colours all around.
+- **any other picture** becomes a room in front of you, with its colours all around;
+- a **3D room** (a `.riftroom` file) puts you inside a scene: ground, water and trees around you with real depth, a sky
+  far beyond them, and things that move gently, such as rippling water. Its picture in the list says **Motion** when
+  something in it moves. Flat, smooth water reflects the trees and the shore around it, not only the sky.
+
+In a 3D room, windows stay in front of its nearest tree or rock and above its ground or water, the same way they stay
+inside a picture room. Nothing in a room moves fast or fills your view with motion: Rift Home slows any room that
+would.
 
 Brightness and a Turn slider (to turn a panorama for a better view) are on the same page.
 

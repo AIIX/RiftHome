@@ -4,14 +4,14 @@
 # Rift Home from its release's source (Arch, CachyOS, EndeavourOS, Manjaro). packaging/make-packages.sh builds the
 # release's package with this file and a local source tarball.
 pkgname=rift-home
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="A VR desktop for the Oculus Rift CV1 on RiftLinux: your apps as windows in a room around you"
 arch=('x86_64')
 url="https://github.com/AIIX/RiftHome"
 license=('Apache-2.0' 'CC-BY-4.0' 'BSL-1.0' 'CC0-1.0' 'LicenseRef-BlendKit-Royalty-Free')
 depends=('riftlinux' 'qt6-base' 'qt6-declarative' 'wlroots0.20' 'wayland' 'libxkbcommon' 'pixman' 'libdrm' 'openxr'
-	'vulkan-icd-loader' 'libglvnd' 'polkit' 'glib2' 'dbus' 'xorg-xwayland' 'gcc-libs' 'glibc')
+	'vulkan-icd-loader' 'libglvnd' 'polkit' 'glib2' 'dbus' 'xorg-xwayland' 'zlib' 'gcc-libs' 'glibc')
 makedepends=('cmake' 'ninja' 'wayland-protocols' 'vulkan-headers' 'shaderc' 'libxcb')
 optdepends=('mpv: HDR video player'
 	'firefox: web browser with HDR video'
@@ -21,7 +21,8 @@ optdepends=('mpv: HDR video player'
 	'libpulse: Sound settings (pactl)'
 	'libnotify: messages from the desktop menu entry'
 	'kde-cli-tools: keeps the desktop awake while Rift Home runs from the desktop'
-	'steam: games and SteamVR apps')
+	'steam: games and SteamVR apps'
+	'onnxruntime-cuda: 3D video made from 2D on an NVIDIA card (TensorRT 11 works too)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 

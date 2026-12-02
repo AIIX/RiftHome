@@ -296,6 +296,7 @@ class RiftSettings : public QObject
     Q_OBJECT
     Q_PROPERTY(QString frameTheme READ frameTheme WRITE setFrameTheme NOTIFY changed)
     Q_PROPERTY(bool keyboardAuto READ keyboardAuto WRITE setKeyboardAuto NOTIFY changed)
+    Q_PROPERTY(bool scenePeaks READ scenePeaks WRITE setScenePeaks NOTIFY changed)
     Q_PROPERTY(QString roomPhoto READ roomPhoto WRITE setRoomPhoto NOTIFY changed)
     Q_PROPERTY(double roomBrightness READ roomBrightness WRITE setRoomBrightness NOTIFY changed)
     Q_PROPERTY(double windowCurve READ windowCurve WRITE setWindowCurve NOTIFY changed)
@@ -328,12 +329,24 @@ class RiftSettings : public QObject
     Q_PROPERTY(bool reopenApps READ reopenApps WRITE setReopenApps NOTIFY changed)
     Q_PROPERTY(QVariantList photos READ photos NOTIFY photosChanged)
     Q_PROPERTY(QString userRoomsName READ userRoomsName CONSTANT)
+    //! Experimental features Rift Home turned on (RIFT_HOME_EXPERIMENTAL): their settings show only then.
+    Q_PROPERTY(QStringList experimental READ experimental CONSTANT)
+    //! The settings of this build's experimental rooms (a sheet's content, built in where they are), empty if none.
+    Q_PROPERTY(QString experimentalPart READ experimentalPart CONSTANT)
+    //! This build's experimental rooms whose feature is on, for the room chooser: {path, name, kind, group "experimental"}.
+    Q_PROPERTY(QVariantList experimentalRooms READ experimentalRooms CONSTANT)
+    //! A live room's options (liveRoom; experimental), for that part.
+    Q_PROPERTY(QVariantMap liveRoom READ liveRoom NOTIFY changed)
+    //! Video in 3D (video3d: its runtime and model; Display's 3D setup).
+    Q_PROPERTY(QVariantMap video3d READ video3d NOTIFY changed)
     Q_PROPERTY(QString file READ file CONSTANT)
 
 public:
     explicit RiftSettings(QObject *parent = nullptr);
     QString frameTheme() const;
     bool keyboardAuto() const;
+    //! HDR10+ and Dolby Vision films' scene light given to the runtime (video.scenePeaks; on by default).
+    bool scenePeaks() const;
     QString roomPhoto() const;
     double roomBrightness() const;
     double windowCurve() const;
@@ -380,6 +393,7 @@ public:
     }
     void setFrameTheme(const QString &theme);
     void setKeyboardAuto(bool on);
+    void setScenePeaks(bool on);
     void setRoomPhoto(const QString &path);
     void setRoomBrightness(double brightness);
     void setWindowCurve(double curve);
@@ -397,6 +411,15 @@ public:
 
     //! The user's rooms folder as shown ("Pictures/RiftHome").
     QString userRoomsName() const;
+    QStringList experimental() const;
+    QString experimentalPart() const;
+    QVariantList experimentalRooms() const;
+    QVariantMap liveRoom() const;
+    Q_INVOKABLE void setLiveRoomOption(const QString &key, const QVariant &value);
+    QVariantMap video3d() const;
+    Q_INVOKABLE void setVideo3dOption(const QString &key, const QVariant &value);
+    //! What Rift Home measured of a live room's camera, per kind and mode (live-room-calibration.json beside the settings).
+    Q_INVOKABLE QVariantMap liveRoomMeasured() const;
 
     /*!
      * Rooms to choose from, each with its group (folders of their own, as desktops have for wallpapers):

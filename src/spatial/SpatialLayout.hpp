@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "spatial/Stereo.hpp"
 #include "spatial/Math.hpp"
 
 #include <QJsonObject>
@@ -47,6 +48,11 @@ struct SpatialWindow {
     //! not knocked aside by a grip pressed by chance. Its size and scale still change (the grab's thumbstick too).
     bool locked = false;
     bool follow = false;
+    //! A backdrop (an app's window with a distance, setAppWindowDefaults: a camera's picture): behind the other windows,
+    //! always where the user looks (eased, left and right, up and down), facing the eyes; not in the following group.
+    bool backdrop = false;
+    float backdropAzimuth = 0.0f;
+    float backdropElevation = 0.0f;
     // Follow mode: where the window sits in the following group (relative to its yaw and centre).
     float followAzimuth = 0.0f;
     float followDistance = 1.6f;
@@ -61,6 +67,13 @@ struct SpatialWindow {
     //! 0 flat, 1 bent through kMaxCurveAngle (the same shape at any size).
     float curvature = 0.0f;
     bool minimized = false; //!< hidden in the room (still running); Home's running apps bring it back
+    bool video3d = false; //!< its 3D turned on (the menu's 3D button; for as long as it is open)
+    //! What its 3D shows now: a 3D film's two pictures found in it (side by side, top and bottom), or Off (its 2D
+    //! picture: made 3D from its depth); found while its 3D is on.
+    Stereo stereo = Stereo::Off;
+    //! Its film's colours made vibrant (the cinema screen's colour buttons, mpv): remembered for its app, the next film
+    //! opens so too.
+    bool vibrant = false;
     bool x11 = false; //!< WindowInfo::x11
     //! Maximized: its scale is maximizedDensity times smaller (more pixels, the same size in the room); saved and
     //! remembered at its normal scale.
@@ -211,6 +224,12 @@ public:
     void makeMain(int windowId, const Pose &head);
     //! Pinned (anchored in the room) or not; returns the new state.
     bool togglePin(int windowId);
+    //! The window's 3D on or off; returns the new state (false: no such window). Off forgets what it found.
+    bool toggleVideo3d(int windowId);
+    //! What the window's 3D found it shows (a 3D film's two pictures, or Off: a 2D picture).
+    void setStereo(int windowId, Stereo mode);
+    //! The window's film in its own colours or vibrant ones, remembered for its app; false when there is no such window.
+    bool setVibrant(int windowId, bool vibrant);
     //! The window's place locked (SpatialWindow::locked) or not; returns the new state (false: no such window).
     bool toggleLock(int windowId);
     /*!
@@ -257,14 +276,28 @@ public:
     //! The group catches up when the user has turned or walked away by more than a threshold.
     void updateFollow(const Pose &head, float dt);
     /*!
+     * How an app's window opens: @p widthMeters wide (0: its own size) the first time; with @p follow every time in
+     * front of the user, that wide and following (follow mode), whatever was remembered.
+     */
+    void setAppWindowDefaults(const std::string &appId, float widthMeters, bool follow, float distanceMeters = 0.0f);
+    /*!
      * The room drawn at a finite distance: a sphere of @p radius metres about @p centre (0: none, or not drawn). The
      * runtime does not depth-test layers, so a window beyond the room's surface is drawn over the room while each eye's
      * view puts it behind it: two depths at once, the window floating and sliding with the head (it can make people
      * feel sick). Windows, their frame's controls included, stay kRoomMargin inside it.
      */
     void setRoomBound(Vec3 centre, float radius);
+    /*!
+     * A room with a floor or water at height @p y (none: no floor): windows, their controls included, stay
+     * kFloorMargin above it. Below the floor a window would be drawn over the ground the eyes see in front of it.
+     */
+    void setRoomFloor(std::optional<float> y);
     //! The farthest point of @p window and its frame's controls (FrameLayout's hover area) from the room's centre.
     float farthestFromRoomCentre(const SpatialWindow &window) const;
+    //! The lowest point of @p window and its frame's controls.
+    float lowestPoint(const SpatialWindow &window) const;
+    //! @p window is within the room's sphere and above its floor (always, without them).
+    bool fitsInRoom(const SpatialWindow &window) const;
     /*!
      * Every window inside the room (the one held or dragged left to its own limits): one beyond comes nearer the room's
      * centre and smaller by as much, so from there it looks the same (placed while the room was off, made larger by its
@@ -272,6 +305,7 @@ public:
      */
     void keepWindowsInRoom();
     static constexpr float kRoomMargin = 0.25f; //!< metres inside the room's surface
+    static constexpr float kFloorMargin = 0.1f; //!< metres above the room's floor
 
     /*!
      * The user recentred (LOCAL moved to their head; RiftLinux's runtime does not say by how much): the whole
@@ -300,7 +334,9 @@ private:
     Pose placeNew(float width, const Pose &head, int exclude = 0) const;
     //! Windows in the way of @p windowId (overlapping it as seen from the eyes, nearer or about as far) move aside to the
     //! nearest free place: Make Main, and a window going fullscreen (a game started from Steam opened behind it).
-    void moveAsideFrom(int windowId, const Pose &head);
+    //! @p onlyNearer: only those nearer or as far, which hide it (a window back at its app's remembered place: Stremio's
+    //! external mpv opened behind Stremio's window); one behind it stays.
+    void moveAsideFrom(int windowId, const Pose &head, bool onlyNearer = false);
     /*!
      * The windows @p windowId moved aside back where they were, now that it is gone (closed, minimized, out of
      * fullscreen): Settings opened in front pushed Chromium aside for good. Only those the user has not
@@ -315,14 +351,25 @@ private:
     void ensureHome(const Pose &head);
 
     LayoutOptions m_options;
+    struct AppWindowDefaults {
+        float widthMeters = 0.0f;
+        bool follow = false;
+        float distanceMeters = 0.0f; //!< following: this far (behind the other windows); 0: as new windows
+    };
+    std::map<std::string, AppWindowDefaults> m_appDefaults; //!< setAppWindowDefaults
     std::map<int, SpatialWindow> m_windows;
     std::map<std::string, SpatialWindow> m_remembered; //!< poses relative to the home
     Pose m_home;
     Vec3 m_roomCentre; //!< setRoomBound()
     float m_roomRadius = 0.0f;
+    std::optional<float> m_roomFloor; //!< setRoomFloor()
     float roomLimit() const
     {
         return m_roomRadius > 0.0f ? m_roomRadius - kRoomMargin : 0.0f;
+    }
+    bool roomBounded() const
+    {
+        return roomLimit() > 0.0f || m_roomFloor.has_value();
     }
     //! How a window beyond the room comes back inside: nearer its centre (its size kept: a push stops), smaller (its
     //! place kept: growing stops), or both by the same factor about its centre (it looks the same from there).

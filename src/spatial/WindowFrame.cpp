@@ -22,9 +22,11 @@ FrameLayout FrameLayout::compute(float width, float height, float cornerRadius, 
 
     // The menu pill on the left, centred on the window's height.
     const float pillWidth = kButton * u;
-    const float pillHeight = (kMenuButtons * kButton + 2.0f * kMenuPadding) * u;
+    f.with3d = menuHas3d;
+    const int buttons = menuButtons(f.with3d);
+    const float pillHeight = (buttons * kButton + 2.0f * kMenuPadding) * u;
     f.menu = {-w - gap - pillWidth / 2.0f, 0.0f, pillWidth, pillHeight};
-    for (int i = 0; i < kMenuButtons; ++i) {
+    for (int i = 0; i < buttons; ++i) {
         const float top = pillHeight / 2.0f - kMenuPadding * u;
         f.buttons[i] = {f.menu.x, top - (i + 0.5f) * kButton * u, kButton * u, kButton * u};
     }
@@ -42,12 +44,21 @@ FrameLayout FrameLayout::compute(float width, float height, float cornerRadius, 
     const float shapeHeight = kAspectHeight * u;
     const float originalWidth = kAspectOriginalButton * u;
     const float shapeWidth = kAspectButton * u;
-    f.aspectBar = {0.0f, f.grab.y - bar / 2.0f - 0.6f * gap - shapeHeight / 2.0f, originalWidth + (kAspects - 1) * shapeWidth, shapeHeight};
+    // After them, apart, the film's colours (the row stays centred as a whole).
+    const float colourGap = kColourGap * u;
+    const float colourWidth = kColourButton * u;
+    f.aspectBar = {0.0f, f.grab.y - bar / 2.0f - 0.6f * gap - shapeHeight / 2.0f,
+                   originalWidth + (kAspects - 1) * shapeWidth + colourGap + kColours * colourWidth, shapeHeight};
     float edge = f.aspectBar.x - f.aspectBar.width / 2.0f; // each button's left edge, left to right
     for (int i = 0; i < kAspects; ++i) {
         const float w = i == 0 ? originalWidth : shapeWidth;
         f.aspects[i] = {edge + w / 2.0f, f.aspectBar.y, w, shapeHeight};
         edge += w;
+    }
+    edge += colourGap;
+    for (int i = 0; i < kColours; ++i) {
+        f.colours[i] = {edge + colourWidth / 2.0f, f.aspectBar.y, colourWidth, shapeHeight};
+        edge += colourWidth;
     }
     // The scale handle: an arc around the rounded corner, arms along both edges.
     const float cx = w - cornerRadius;
@@ -90,9 +101,9 @@ FrameControl FrameLayout::hit(float x, float y) const
         return FrameControl::None;
     }
     if (menu.grown(0.01f * unit, 0.0f).contains(x, y)) {
-        for (int i = 0; i < kMenuButtons; ++i) {
+        for (int i = 0; i < menuButtons(with3d); ++i) {
             if (buttons[i].grown(0.01f * unit, 0.0f).contains(x, y)) {
-                return kMenuOrder[i];
+                return menuControl(i, with3d);
             }
         }
         return FrameControl::None;
@@ -101,6 +112,11 @@ FrameControl FrameLayout::hit(float x, float y) const
         for (int i = 0; i < kAspects; ++i) {
             if (aspects[i].grown(0.0f, 0.004f * unit).contains(x, y)) {
                 return kAspectOrder[i];
+            }
+        }
+        for (int i = 0; i < kColours; ++i) {
+            if (colours[i].grown(0.0f, 0.004f * unit).contains(x, y)) {
+                return kColourOrder[i];
             }
         }
         return FrameControl::None;
@@ -138,6 +154,19 @@ int aspectIndex(FrameControl control)
     for (int i = 0; i < kAspects; ++i) {
         if (kAspectOrder[i] == control) {
             return i;
+        }
+    }
+    return -1;
+}
+
+int rowIndex(FrameControl control)
+{
+    if (const int shape = aspectIndex(control); shape >= 0) {
+        return shape;
+    }
+    for (int i = 0; i < kColours; ++i) {
+        if (kColourOrder[i] == control) {
+            return kAspects + i;
         }
     }
     return -1;

@@ -51,7 +51,8 @@ enum class LayerPrimaries : uint32_t {
     Bt2020 = 1,
 };
 
-//! The description chained on a window's layer (XrCompositionLayerHdrMNDX without the per-frame scene values).
+//! The description chained on a window's layer (XrCompositionLayerHdrMNDX): its static values, and the scene peak
+//! where the content's own dynamic metadata gives one.
 struct LayerHdrDescription {
     LayerTransfer transfer = LayerTransfer::Sdr;
     LayerPrimaries primaries = LayerPrimaries::Bt709;
@@ -60,6 +61,10 @@ struct LayerHdrDescription {
     float masteringMaxNits = 0;
     float maxCllNits = 0;
     float maxFallNits = 0;
+    //! This frame's scene peak and average from the content's own dynamic metadata (HDR10+'s maxSCL, Dolby Vision's
+    //! level 1), 0: none (the runtime then measures the picture).
+    float sceneMaxNits = 0;
+    float sceneAverageNits = 0;
 
     bool operator==(const LayerHdrDescription &) const = default;
 };

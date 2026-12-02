@@ -18,8 +18,11 @@ launcher.
 - A dock with the keyboard, notifications, screenshots, volume, the time and the network.
 - Windows you grab and move, make nearer or farther, scale, resize, tilt, curve, pin, lock in place or let follow you.
 - Cinema mode for video: one window as a large 4K screen with the room dimmed, a film in mpv in its own shape
-  (Scope, IMAX, 16:9 and more).
-- HDR video in Firefox and mpv, shown with its HDR description.
+  (Scope, IMAX, 16:9 and more) and in its own or vibrant colours.
+- HDR video in Firefox and mpv, shown with its HDR description; HDR10+ and Dolby Vision films in mpv follow each
+  scene's brightness as graded.
+- 3D films (side by side or top and bottom) played in 3D.
+- 2D video converted to 3D (experimental), using a depth model you download and TensorRT or ONNX Runtime.
 - Rooms around you: Rift Home's own, your own 2:1 panoramas and photos, or your desktop's wallpapers.
 - A virtual keyboard that opens by itself under the window you type into.
 - Notifications from your apps, shown in the room.
@@ -36,6 +39,8 @@ launcher.
 - A 64-bit Linux computer. There are packages for Arch (and CachyOS, EndeavourOS, Manjaro), Fedora 44 and later and
   Ubuntu 26.10; other distributions build from source.
 - An NVIDIA graphics card with driver 615 is the tested setup. AMD and Intel graphics are untested.
+- For 3D video only (optional): TensorRT 11 on an NVIDIA card, or ONNX Runtime 1.17 or newer with graphics card
+  support ([Settings](docs/settings.md#3d-video)).
 
 [Getting started](docs/getting-started.md) has the details.
 
@@ -75,6 +80,7 @@ You need a C++20 compiler, CMake 3.25 or later, Ninja and the following developm
 - pixman
 - OpenXR (the loader and headers)
 - Vulkan (the loader and headers) and `glslc` (shaderc), for the shaders
+- zlib, for reading 3D rooms (`.riftroom` packages)
 - polkit's agent library (polkit-agent-1), for the password prompt in Settings
 - xcb, for one of the test tools (optional)
 - Doxygen, for the API documentation (optional)

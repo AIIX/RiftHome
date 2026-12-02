@@ -25,6 +25,8 @@ namespace RiftHome::App
  * socket, each with its own log file. With an isolated XDG folder they read and write their settings there, so the
  * desktop's settings stay untouched.
  */
+class MpvWatcher;
+
 class AppLauncher : public QObject
 {
     Q_OBJECT
@@ -39,6 +41,11 @@ public:
     explicit AppLauncher(const Options &options, QObject *parent = nullptr);
     ~AppLauncher() override;
 
+    //! An mpv started from here gets a control socket, followed by @p watcher (its HDR10+ scene peaks).
+    void setMpvWatcher(MpvWatcher *watcher)
+    {
+        m_mpvWatcher = watcher;
+    }
     //! Runs a shell command line; its output goes to `<logDir>/NN-<program>.log`.
     //! @p onStarted gets its process id once running (sh's exec keeps it the program's).
     //! @p tag: what it was started as (an app's desktop id), for reopening it next time (runningTags()).
@@ -144,6 +151,7 @@ private:
     QString m_x11Display;
     QString m_fontConfig; //!< FONTCONFIG_FILE for the apps: grayscale antialiasing (empty: not written)
     int m_count = 0;
+    MpvWatcher *m_mpvWatcher = nullptr;
 };
 
 } // namespace RiftHome::App

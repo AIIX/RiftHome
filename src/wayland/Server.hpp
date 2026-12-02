@@ -223,6 +223,31 @@ public:
     void dumpWindows(const QString &dir, const QString &suffix) const;
     void outputDestroyed(Output *output);
     //! The colour description a window's (@p root's) last tagged video (P010) surface had, for its next untagged ones.
+    /*!
+     * The light of a client's scene from its film's own metadata (MpvWatcher: an mpv's, by its pid, from HDR10+ or
+     * Dolby Vision), given with its HDR buffers to the runtime (sceneMaxNits, sceneAverageNits); 0: none. Off
+     * (Settings, "video.scenePeaks"): none given, for comparing.
+     */
+    struct SceneLight {
+        float maxNits = 0.0f;
+        float averageNits = 0.0f;
+    };
+    void setScenePeak(qint64 pid, float maxNits, float averageNits)
+    {
+        if (maxNits > 0.0f) {
+            m_scenePeaks.insert(pid, {maxNits, averageNits});
+        } else {
+            m_scenePeaks.remove(pid);
+        }
+    }
+    SceneLight scenePeak(qint64 pid) const
+    {
+        return m_scenePeaksOn ? m_scenePeaks.value(pid, SceneLight{}) : SceneLight{};
+    }
+    void setScenePeaksOn(bool on)
+    {
+        m_scenePeaksOn = on;
+    }
     void rememberVideoDescription(wlr_surface *root, const Color::SurfaceColorDescription &description)
     {
         m_videoDescriptions.insert(root, description);
@@ -234,6 +259,11 @@ public:
     }
     //! Frame callbacks for every mapped window, once per output frame.
     void sendFrameDone(const timespec &now);
+    /*!
+     * While @p hold, no window is told it was shown (no frame callbacks): nothing of them is shown (the headset's live
+     * view), so the apps stop drawing (a video's sound plays on) until it ends and they draw again.
+     */
+    void holdFrames(bool hold);
     wlr_xdg_toplevel_decoration_v1 *decorationFor(wlr_xdg_toplevel *toplevel) const
     {
         return m_decorations.value(toplevel);
@@ -271,6 +301,7 @@ private:
     bool m_makingX11Output = false;
     Listener m_x11OutputDestroy;
     int m_framesPaced = 0; //!< sendFrameDone calls since the last stats line
+    bool m_framesHeld = false; //!< holdFrames()
     // Its own session (Backend::Drm): the login session, the headset's lease, the monitor's page.
     void offerHeadset(wlr_output *output);
     void setHeadsetState(const QString &state, bool ok);
@@ -314,6 +345,8 @@ private:
     QHash<wlr_surface *, uint64_t> m_surfaceIds;
     QHash<wlr_surface *, SurfaceExport *> m_exports;
     QHash<wlr_surface *, Color::SurfaceColorDescription> m_videoDescriptions; //!< by window root surface
+    QHash<qint64, SceneLight> m_scenePeaks; //!< setScenePeak(): by client pid
+    bool m_scenePeaksOn = true;
     uint64_t m_nextSurfaceId = 1;
     QHash<uint64_t, wlr_buffer *> m_lockedBuffers;
     uint64_t m_nextToken = 1;

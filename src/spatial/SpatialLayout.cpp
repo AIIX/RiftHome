@@ -7,6 +7,7 @@
 #include <QJsonArray>
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 
 namespace RiftHome::Spatial
@@ -247,14 +248,22 @@ void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &hea
         const bool appShown = std::any_of(m_windows.begin(), m_windows.end(), [&](const auto &entry) {
             return entry.second.appId == info.appId;
         });
-        if (remembered != m_remembered.end() && !appShown) {
+        // An app whose window follows the user (setAppWindowDefaults): always in front, its width, following, whatever
+        // was remembered (a camera's window saved small and aside opened there again, not where the user looks).
+        const auto defaults = info.appId.empty() ? m_appDefaults.end() : m_appDefaults.find(info.appId);
+        const bool followsAlways = defaults != m_appDefaults.end() && defaults->second.follow;
+        const bool atRememberedPlace = remembered != m_remembered.end() && !appShown && !followsAlways;
+        if (remembered != m_remembered.end()) {
+            window.vibrant = remembered->second.vibrant; // the app's films as it was last chosen, wherever it opens
+        }
+        if (atRememberedPlace) {
             window.pose = m_home * remembered->second.pose;
             window.pinned = remembered->second.pinned;
             window.locked = remembered->second.locked;
             window.follow = remembered->second.follow;
-            if (m_curve < 0.999f) {
-                followArc(window, m_home.position); // remembered from another curve: turned to this one where it stands
-            }
+            // Turned to the arrangement where it stands (to the user, fully curved): a window remembered turned away (moved
+            // in by a room's bound, or grabbed from elsewhere) opens facing the user again; its own turn is kept apart.
+            followArc(window, m_home.position);
             // Its size in the room as it was: its pixels are more or fewer if its app drew at another scale then.
             window.scale = std::clamp(remembered->second.scale * remembered->second.pixelScale / std::max(info.pixelScale, 0.1f), kMinScale, kMaxScale)
                 / density;
@@ -270,11 +279,36 @@ void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &hea
                 window.scale = kLargestNewWidthPx / (float(info.widthPx) / density);
             }
             window.scale /= density;
-            window.pose = m_openInFront ? placeInFront(widthMeters(window), head) : placeNew(widthMeters(window), head);
+            if (defaults != m_appDefaults.end() && defaults->second.widthMeters > 0.0f && widthMeters(window) > 0.0f) {
+                // (Past the largest a user makes a window: a camera's picture about its real size, 100 degrees across.)
+                window.scale = std::clamp(window.scale * defaults->second.widthMeters / widthMeters(window), kMinScale, 12.0f);
+            }
+            const bool inFront = m_openInFront || followsAlways;
+            window.pose = inFront ? placeInFront(widthMeters(window), head) : placeNew(widthMeters(window), head);
+            if (followsAlways && defaults->second.distanceMeters > 0.0f) {
+                // Straight ahead that far, behind the other windows (a camera's picture as the room behind them).
+                const float d = defaults->second.distanceMeters;
+                const float azimuth = azimuthOf(head.forward());
+                const Vec3 position = head.position + directionOf(azimuth) * d + Vec3{0.0f, m_options.height * d / m_options.distance, 0.0f};
+                window.pose = {Quat::fromYaw(facingYaw(position, head.position)), position};
+            }
             window.followDistance = m_options.distance;
             window.followHeight = m_options.height;
+            if (followsAlways && defaults->second.distanceMeters > 0.0f) {
+                window.backdrop = true;
+                window.followDistance = defaults->second.distanceMeters;
+                window.backdropAzimuth = azimuthOf(head.forward());
+                window.backdropElevation = 0.0f;
+            } else if (followsAlways) {
+                joinGroup(window, head);
+            }
         }
         m_windows.emplace(info.windowId, window);
+        if (atRememberedPlace) {
+            // Never opened hidden there: a window that took that place meanwhile steps aside, and comes back when this
+            // one goes (restoreMovedAsideBy). New places are free or in front already.
+            moveAsideFrom(info.windowId, head, true);
+        }
     }
 }
 
@@ -623,7 +657,7 @@ void SpatialLayout::updateGrab(const Pose &controller, const Pose &head, float p
     }
     const Quat orientation = Quat::fromYaw(yaw);
     window.pose = {orientation, target - (orientation * tilt).rotate(offset)};
-    if (roomLimit() > 0.0f && farthestFromRoomCentre(window) > roomLimit()) {
+    if (roomBounded() && !fitsInRoom(window)) {
         // Pushed (or held) past the room's surface: it stops inside it, nearer the room's centre at its size, and the
         // grab takes it from there, so pushing on does not build up beyond the room.
         keepInRoom(window, Inside::Nearer);
@@ -848,7 +882,7 @@ void SpatialLayout::makeMain(int windowId, const Pose &head)
     m_dirty = true;
 }
 
-void SpatialLayout::moveAsideFrom(int windowId, const Pose &head)
+void SpatialLayout::moveAsideFrom(int windowId, const Pose &head, bool onlyNearer)
 {
     const auto it = m_windows.find(windowId);
     if (it == m_windows.end()) {
@@ -865,7 +899,7 @@ void SpatialLayout::moveAsideFrom(int windowId, const Pose &head)
         }
         const Vec3 relative = other.pose.position - head.position;
         const float d = horizontalDistance(relative);
-        if (d < 0.1f || d > distance + 0.6f) {
+        if (d < 0.1f || d > distance + 0.6f || (onlyNearer && d > distance + 0.1f)) {
             continue;
         }
         const float otherHalf = std::atan(widthMeters(other) / 2.0f / d);
@@ -1088,6 +1122,47 @@ bool SpatialLayout::toggleFollow(int windowId, const Pose &head)
     return window.follow;
 }
 
+bool SpatialLayout::toggleVideo3d(int windowId)
+{
+    const auto it = m_windows.find(windowId);
+    if (it == m_windows.end()) {
+        return false;
+    }
+    it->second.video3d = !it->second.video3d;
+    it->second.stereo = Stereo::Off;
+    m_dirty = true;
+    return it->second.video3d;
+}
+
+void SpatialLayout::setStereo(int windowId, Stereo mode)
+{
+    if (const auto it = m_windows.find(windowId); it != m_windows.end() && it->second.stereo != mode) {
+        it->second.stereo = mode;
+        m_dirty = true;
+    }
+}
+
+bool SpatialLayout::setVibrant(int windowId, bool vibrant)
+{
+    const auto it = m_windows.find(windowId);
+    if (it == m_windows.end()) {
+        return false;
+    }
+    if (it->second.vibrant != vibrant) {
+        it->second.vibrant = vibrant;
+        if (const auto kept = m_remembered.find(it->second.appId); kept != m_remembered.end()) {
+            kept->second.vibrant = vibrant; // also while the app's last place is remembered apart from this window
+        }
+        m_dirty = true;
+    }
+    return true;
+}
+
+void SpatialLayout::setAppWindowDefaults(const std::string &appId, float widthMeters, bool follow, float distanceMeters)
+{
+    m_appDefaults[appId] = {std::max(widthMeters, 0.0f), follow, std::max(distanceMeters, 0.0f)};
+}
+
 void SpatialLayout::setFollowAll(bool on, const Pose &head)
 {
     for (auto &[id, window] : m_windows) {
@@ -1115,6 +1190,23 @@ bool SpatialLayout::followAll() const
 
 void SpatialLayout::updateFollow(const Pose &head, float dt)
 {
+    // Backdrops: where the user looks, eased (a fifth of a second), at their distance, facing the eyes.
+    for (auto &[id, window] : m_windows) {
+        if (!window.backdrop || (m_grab && m_grab->windowId == id)) {
+            continue;
+        }
+        const Vec3 forward = head.forward();
+        const float elevation = std::clamp(std::asin(std::clamp(forward.y, -1.0f, 1.0f)), -radians(45.0f), radians(45.0f));
+        const float k = 1.0f - std::exp(-std::max(dt, 0.0f) / 0.12f);
+        window.backdropAzimuth += angleDifference(azimuthOf(forward), window.backdropAzimuth) * k;
+        window.backdropElevation += (elevation - window.backdropElevation) * k;
+        const Vec3 along = directionOf(window.backdropAzimuth) * std::cos(window.backdropElevation)
+            + Vec3{0.0f, std::sin(window.backdropElevation), 0.0f};
+        window.pose.position = head.position + along * window.followDistance;
+        window.pose.orientation = Quat::fromYaw(facingYaw(window.pose.position, head.position));
+        window.tilt = -window.backdropElevation; // its face to the eyes, above or below them
+        m_dirty = true;
+    }
     const bool anyone = std::any_of(m_windows.begin(), m_windows.end(), [](const auto &e) {
         return e.second.follow;
     });
@@ -1158,6 +1250,31 @@ void SpatialLayout::setRoomBound(Vec3 centre, float radius)
     m_roomRadius = std::max(radius, 0.0f);
 }
 
+void SpatialLayout::setRoomFloor(std::optional<float> y)
+{
+    m_roomFloor = y;
+}
+
+float SpatialLayout::lowestPoint(const SpatialWindow &window) const
+{
+    const FrameLayout frame = FrameLayout::compute(widthMeters(window), heightMeters(window), 0.02f, (window.pose.position - m_roomCentre).length());
+    const FrameRect &r = frame.hover;
+    const Pose surface = surfacePose(window);
+    float lowest = std::numeric_limits<float>::infinity();
+    for (const float sx : {-0.5f, 0.5f}) {
+        for (const float sy : {-0.5f, 0.5f}) {
+            lowest = std::min(lowest, surface.transform({r.x + sx * r.width, r.y + sy * r.height, 0.0f}).y);
+        }
+    }
+    return lowest;
+}
+
+bool SpatialLayout::fitsInRoom(const SpatialWindow &window) const
+{
+    return (roomLimit() <= 0.0f || farthestFromRoomCentre(window) <= roomLimit())
+        && (!m_roomFloor || lowestPoint(window) >= *m_roomFloor + kFloorMargin);
+}
+
 float SpatialLayout::farthestFromRoomCentre(const SpatialWindow &window) const
 {
     // Its corners with its frame's controls (the menu pill, the bars, a margin) at the size they have at its distance;
@@ -1176,8 +1293,7 @@ float SpatialLayout::farthestFromRoomCentre(const SpatialWindow &window) const
 
 void SpatialLayout::keepInRoom(SpatialWindow &window, Inside how)
 {
-    const float limit = roomLimit();
-    if (limit <= 0.0f || farthestFromRoomCentre(window) <= limit) {
+    if (!roomBounded() || fitsInRoom(window)) {
         return;
     }
     const Vec3 from = window.pose.position - m_roomCentre;
@@ -1194,11 +1310,11 @@ void SpatialLayout::keepInRoom(SpatialWindow &window, Inside how)
     float low = how == Inside::Nearer ? std::min(1.0f, 1.0f / std::max(from.length(), 1e-3f)) : 0.0f;
     float high = 1.0f;
     apply(low);
-    if (farthestFromRoomCentre(window) <= limit) {
+    if (fitsInRoom(window)) {
         for (int i = 0; i < 24; ++i) {
             const float middle = (low + high) / 2.0f;
             apply(middle);
-            (farthestFromRoomCentre(window) <= limit ? low : high) = middle;
+            (fitsInRoom(window) ? low : high) = middle;
         }
         apply(low);
     } else if (how == Inside::Nearer) {
@@ -1212,12 +1328,13 @@ void SpatialLayout::keepInRoom(SpatialWindow &window, Inside how)
 
 void SpatialLayout::keepWindowsInRoom()
 {
-    if (roomLimit() <= 0.0f) {
+    if (!roomBounded()) {
         return;
     }
     for (auto &[id, window] : m_windows) {
-        if (window.minimized || (m_grab && m_grab->windowId == id) || (m_drag && m_drag->windowId == id)) {
-            continue; // hidden; or held: its grab or drag keeps it inside
+        if (window.minimized || window.backdrop || (m_grab && m_grab->windowId == id) || (m_drag && m_drag->windowId == id)) {
+            continue; // hidden; a backdrop (placed every frame where the user looks: kept in, it shrank every frame to
+                      // nothing); or held: its grab or drag keeps it inside
         }
         if (window.follow && m_groupSet) {
             // Following: placed again every frame from the group's distances, so those come in too (else it would come
@@ -1229,7 +1346,13 @@ void SpatialLayout::keepWindowsInRoom()
             window.followHeight = relative.y;
             continue;
         }
+        const Vec3 before = window.pose.position;
         keepInRoom(window, Inside::Both);
+        if ((window.pose.position - before).length() > 1e-4f) {
+            followArc(window, m_home.position); // brought in: turned to the user where it now stands (else it faced
+                                                // where it stood, turned away by its move)
+            m_dirty = true;
+        }
     }
 }
 
@@ -1308,7 +1431,8 @@ QJsonObject SpatialLayout::save() const
                                    {QStringLiteral("follow"), window.follow},
                                    {QStringLiteral("followAzimuth"), window.followAzimuth},
                                    {QStringLiteral("followDistance"), window.followDistance},
-                                   {QStringLiteral("followHeight"), window.followHeight}});
+                                   {QStringLiteral("followHeight"), window.followHeight},
+                                   {QStringLiteral("vibrant"), window.vibrant}});
     }
     // Version 2: poses relative to the home (version 1 had LOCAL poses, wrong after a recentre: not read).
     return QJsonObject{{QStringLiteral("version"), 2}, {QStringLiteral("windows"), windows}};
@@ -1336,6 +1460,7 @@ void SpatialLayout::load(const QJsonObject &state)
         window.followAzimuth = float(o.value(QStringLiteral("followAzimuth")).toDouble());
         window.followDistance = float(o.value(QStringLiteral("followDistance")).toDouble(m_options.distance));
         window.followHeight = float(o.value(QStringLiteral("followHeight")).toDouble(m_options.height));
+        window.vibrant = o.value(QStringLiteral("vibrant")).toBool(); // none (before the colour buttons): its own colours
         m_remembered[window.appId] = window;
     }
 }

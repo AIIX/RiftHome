@@ -95,7 +95,7 @@ The page shows the time and date.
 
 | Option | What it does |
 | --- | --- |
-| Change room | Opens the room chooser: **Rift Home** (the rooms that come with it, and "None" for darkness), **Yours** (pictures in `~/Pictures/RiftHome`, with "Add your own" to open that folder) and **Desktop wallpapers**. Press a room to see it around you. **Done** closes the chooser. |
+| Change room | Opens the room chooser: **Rift Home** (the rooms that come with it, and "None" for darkness), **Yours** (pictures and 3D rooms in `~/Pictures/RiftHome`, with "Add your own" to open that folder) and **Desktop wallpapers**. A room's picture says **HDR** when it is in real light and **Motion** when something in it moves (a 3D room's water, for example). Press a room to see it around you. **Done** closes the chooser. |
 | Brightness | How bright the room is, 20 to 100 percent. |
 | Turn | Turns the room, -180 to 180 degrees, for a better view of a panorama. Shown when a room is set. |
 
@@ -121,6 +121,47 @@ How the room looks in cinema mode: **Dark** (black), **Dim** (the default) or **
 | --- | --- |
 | Apps' scale | 100 to 300 percent, in steps of 25 (200 percent is the default). Apps draw their text and buttons that big, with that many more pixels. Open apps change at once, except Chromium-based browsers, which keep their scale until you restart them. |
 | Picture quality | 165 to 200 percent of the headset's pixels, averaged down to them (165 is standard). More is sharper and needs a faster graphics card. It applies from the next start. |
+
+### HDR video
+
+| Option | What it does |
+| --- | --- |
+| Scene brightness | On (the default): for HDR10+ and Dolby Vision films in mpv, the headset follows the brightness of each scene as the film was graded, from the film's own metadata, instead of measuring the picture. Off: the headset measures every film's brightness itself. It changes at once, so you can compare during a film. See [Apps](apps.md#mpv). |
+
+### 3D video
+
+| Option | What it does |
+| --- | --- |
+| 2D video in 3D | Shows whether converting 2D video to 3D is set up. **3D setup** opens a sheet where you choose a runtime and a depth model and set the depth and look. Once both are ready, the 3D button in a window's menu also converts 2D video ([Using Rift Home](using-rift-home.md#3d-video)). |
+
+The 3D button in every window's menu plays 3D films (side by side or top and bottom) in 3D without any setup: Rift
+Home detects the layout and sends each eye its half of the picture. Converting ordinary 2D video to 3D is
+experimental and needs the 3D setup: a depth model estimates how far away each part of the picture is, and Rift Home
+renders a separate view for each eye. The 3D setup sheet starts with notes on what to expect, followed by these
+parts:
+
+- **Depth.** How strong the 3D effect is on 2D video: **Low** (gentle, comfortable for long films), **Moderate** (the
+  default) or **High** (objects stand well out of the screen, and edges show more). **Look** is **Classic** (the
+  depth as the model estimates it) or **Rounder** (more volume and sharper outlines on people and objects, with the
+  edges of the picture kept still). Changes apply immediately, while the film plays.
+- **Runtime.** The software that runs the model. **TensorRT** is NVIDIA's and the fastest choice on an NVIDIA card.
+  The first time it uses a model, it prepares the model for your card, which takes about a minute and happens only
+  once. **ONNX Runtime** works with any graphics card it was built for (CUDA, ROCm, MIGraphX or OpenVINO). A build
+  without graphics card support runs on the processor, which is far too slow for video, and the sheet warns about it
+  in amber. A runtime that is not installed is greyed out with the reason. Rift Home does not include either runtime;
+  install one from your distribution or its vendor ([Troubleshooting](troubleshooting.md#3d-video-does-not-start)).
+- **Model.** Rift Home does not include a model either. You download one here from its authors' release, and Rift
+  Home checks the file before using it. Each model shows its size, licence and source, with Download, Use and Delete
+  buttons.
+
+| Model | Size | Licence | Notes |
+| --- | --- | --- | --- |
+| Distill Any Depth Base | 197 MB | MIT | Recommended: clean edges and good depth. |
+| Depth Anything V2 Small | 50 MB | Apache-2.0 | Small and fast; its depth can flicker a little between frames. |
+| Distill Any Depth Small | 101 MB | MIT | Small, with sharper edges than Depth Anything V2 Small. |
+| Depth Anything V2 Base | 195 MB | CC-BY-NC-4.0 | More detail than Small. Not for commercial use. |
+
+Models are stored in `~/.local/share/rift-home/models`, and TensorRT's prepared copies in `~/.cache/rift-home/video3d`.
 
 ### Lenses
 

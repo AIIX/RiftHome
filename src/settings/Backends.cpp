@@ -4,6 +4,7 @@
 #include "spatial/Controls.hpp"
 
 #include "settings/Parse.hpp"
+#include "xr/RoomPackage.hpp"
 
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -648,6 +649,9 @@ QVariantList RiftSettings::controlRows() const
     QVariantList rows;
     for (std::size_t a = 0; a < RiftHome::Spatial::kButtonActions; ++a) {
         const ButtonAction action = ButtonAction(a);
+        if (action == ButtonAction::LiveView && experimentalPart().isEmpty()) {
+            continue; // the live view comes with an experimental live source only
+        }
         QVariantList bindings;
         for (const auto &binding : map.bindings(action)) {
             bindings.append(QVariantMap{{QStringLiteral("name"), binding.name()}, {QStringLiteral("label"), binding.label()}});
@@ -927,6 +931,71 @@ void RiftSettings::setKeyboardAuto(bool on)
     set(QStringLiteral("keyboard"), QStringLiteral("showOnTextField"), on);
 }
 
+bool RiftSettings::scenePeaks() const
+{
+    return m_settings.value(QStringLiteral("video")).toObject().value(QStringLiteral("scenePeaks")).toBool(true);
+}
+
+void RiftSettings::setScenePeaks(bool on)
+{
+    set(QStringLiteral("video"), QStringLiteral("scenePeaks"), on);
+}
+
+QStringList RiftSettings::experimental() const
+{
+    return qEnvironmentVariable("RIFT_HOME_EXPERIMENTAL").split(QLatin1Char(','), Qt::SkipEmptyParts);
+}
+
+QString RiftSettings::experimentalPart() const
+{
+    const QString part = QStringLiteral(":/experimental/RoomSettings.qml");
+    return !experimental().isEmpty() && QFile::exists(part) ? QStringLiteral("qrc") + part : QString();
+}
+
+QVariantList RiftSettings::experimentalRooms() const
+{
+    QFile file(QStringLiteral(":/experimental/rooms.json"));
+    if (experimental().isEmpty() || !file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    QVariantList rooms;
+    const QStringList on = experimental();
+    for (const QJsonValue &value : QJsonDocument::fromJson(file.readAll()).array()) {
+        QVariantMap room = value.toObject().toVariantMap();
+        if (on.contains(room.value(QStringLiteral("feature")).toString())) {
+            room.insert(QStringLiteral("group"), QStringLiteral("experimental"));
+            rooms << room;
+        }
+    }
+    return rooms;
+}
+
+QVariantMap RiftSettings::liveRoom() const
+{
+    return m_settings.value(QStringLiteral("liveRoom")).toObject().toVariantMap();
+}
+
+QVariantMap RiftSettings::video3d() const
+{
+    return m_settings.value(QStringLiteral("video3d")).toObject().toVariantMap();
+}
+
+void RiftSettings::setVideo3dOption(const QString &key, const QVariant &value)
+{
+    set(QStringLiteral("video3d"), key, QJsonValue::fromVariant(value));
+}
+
+void RiftSettings::setLiveRoomOption(const QString &key, const QVariant &value)
+{
+    set(QStringLiteral("liveRoom"), key, QJsonValue::fromVariant(value));
+}
+
+QVariantMap RiftSettings::liveRoomMeasured() const
+{
+    QFile file(QFileInfo(m_file).dir().filePath(QStringLiteral("live-room-calibration.json")));
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object().toVariantMap() : QVariantMap();
+}
+
 void RiftSettings::setRoomPhoto(const QString &path)
 {
     set(QStringLiteral("room"), QStringLiteral("photo"), path);
@@ -950,10 +1019,11 @@ void RiftSettings::setUse24Hour(bool on)
 namespace
 {
 
-//! Pictures a room can be made of: Radiance HDR and what Qt reads here (JPEG XL and AVIF where their plugins are).
+//! Rooms: packages with a 3D scene (.riftroom), and pictures: Radiance HDR and what Qt reads here (JPEG XL and AVIF
+//! where their plugins are).
 QStringList roomNameFilters()
 {
-    QStringList filters{QStringLiteral("*.hdr")};
+    QStringList filters{QStringLiteral("*.riftroom"), QStringLiteral("*.hdr")};
     const QList<QByteArray> readable = QImageReader::supportedImageFormats();
     for (const char *format : {"jpg", "jpeg", "png", "webp", "jxl", "avif"}) {
         if (readable.contains(QByteArray(format))) {
@@ -1058,6 +1128,21 @@ void RiftSettings::findPhotos()
             return;
         }
         seen << path;
+        // A room package: its own name, its sky in HDR, and whether anything in it moves (read from the start of its
+        // scene only).
+        if (path.endsWith(QLatin1String(".riftroom"), Qt::CaseInsensitive)) {
+            const RiftHome::Room::Summary room = RiftHome::Room::summarize(path);
+            if (!room.valid) {
+                return; // not a room this reads
+            }
+            m_photos << QVariantMap{{QStringLiteral("path"), path},
+                                    {QStringLiteral("name"), room.name.isEmpty() ? name : room.name},
+                                    {QStringLiteral("group"), group},
+                                    {QStringLiteral("hdr"), true},
+                                    {QStringLiteral("scene"), true},
+                                    {QStringLiteral("motion"), room.motion}};
+            return;
+        }
         m_photos << QVariantMap{{QStringLiteral("path"), path},
                                 {QStringLiteral("name"), name},
                                 {QStringLiteral("group"), group},

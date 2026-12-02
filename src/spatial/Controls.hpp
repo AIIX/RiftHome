@@ -36,8 +36,9 @@ enum class ButtonAction {
     VolumeUp,
     VolumeDown,
     Mute,
+    LiveView, //!< the live view (a camera's view of the room, full screen) on or off; with a live source only
 };
-constexpr std::size_t kButtonActions = 15;
+constexpr std::size_t kButtonActions = 16;
 
 //! The inputs a binding is made of, named by slot so other controllers can map onto them later.
 enum class ControllerInput {

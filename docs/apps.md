@@ -54,9 +54,32 @@ Chromium-based browsers (Chromium, Google Chrome, Brave and the like, also from 
 ## mpv
 
 mpv starts with `--target-colorspace-hint=yes --target-colorspace-hint-mode=source` added, so that HDR video is
-described by the film's own metadata and shown as it was made. Your mpv configuration is not changed. If you give
-the options yourself, Rift Home leaves them as you wrote them. Rift Home was tested with mpv's `gpu-next` video output
+described by the film's own metadata and shown as it was made. Your mpv.conf is not changed. If you give the options
+yourself, Rift Home leaves them as you wrote them. Rift Home was tested with mpv's `gpu-next` video output
 (`--vo=gpu-next`).
+
+On the cinema screen, the row under an mpv film has two colour buttons after the shapes. **Original** shows the film's
+colours as they are. **Vibrant** makes blues, cyans, greens and the green-gold of hazel eyes more vivid, raising the
+dullest colours the most, and gives reds and oranges a slight lift. Brightness and hue do not change. Skin, lips,
+sand, greys and purples keep their exact values, and an HDR film stays HDR with its own metadata. Rift Home remembers
+the choice for mpv, so the next film opens the same way.
+
+HDR10+ and Dolby Vision films carry the brightness of each scene in their own metadata: the colourist's peak for every
+scene (HDR10+), the peak and average of every shot (Dolby Vision). Rift Home reads these from every mpv in the room as
+the film plays, wherever it was started (Home, the app menu, a file manager, Stremio's external player), and gives
+them to the headset, so its HDR picture follows the film's own brightness at every cut instead of measuring the
+picture. "Scene brightness" in [Settings](settings.md) switches it off, to compare.
+
+Rift Home reads them through mpv's control socket. An mpv that Rift Home starts gets one on its command line
+(`--input-ipc-server`), unless you give one yourself. Any other mpv gets it from Rift Home's script for mpv,
+`rift-home.lua`, which Rift Home puts in mpv's scripts folder when it starts: `~/.config/mpv/scripts`, or
+`$MPV_HOME/scripts` when you set `MPV_HOME`, or `~/.mpv/scripts` when that is the only mpv folder you have (and the
+same in Rift Home's own app settings, for apps started with "Use my own app data" off). The script
+acts only in an mpv shown in Rift Home. There it opens the control socket (an mpv that has its own keeps it, and Rift
+Home uses that one) and adds the two options above, unless you set them to something else yourself. In any other
+mpv it does nothing, and it stays there harmlessly if you remove Rift Home. An mpv run with `load-scripts=no` or
+`--no-config` does not load it, and neither does a Flatpak mpv, which keeps its own folders: for those the headset
+measures the picture's brightness itself.
 
 For the best picture from every mpv, wherever it is started (a file manager, Stremio's external player), put these in
 `~/.config/mpv/mpv.conf`. They change how finely mpv draws the film, not what it shows: mpv's sharpest built-in
@@ -77,15 +100,8 @@ target-colorspace-hint-mode=source
 Stremio's own player shows video in SDR. For HDR, play the film in an external player: choose Stremio's "Play in
 External Player" and pick mpv. The film opens in mpv as a window in the room, in HDR (the headset shows it as HDR).
 
-Rift Home adds two options to an mpv it starts itself, so that the film is described by its own brightness metadata.
-An mpv that Stremio starts does not get them: it describes the film by Rift Home's full HDR range instead, and the
-film can look darker than it was made. For the same picture as from Home, put the options in your mpv configuration
-(`~/.config/mpv/mpv.conf`):
-
-```
-target-colorspace-hint=yes
-target-colorspace-hint-mode=source
-```
+The mpv that Stremio starts gets the same as an mpv started from Home, through Rift Home's script for mpv (see
+[mpv](#mpv)): HDR described by the film's own metadata, and the scene brightness of HDR10+ and Dolby Vision films.
 
 ## Steam and Proton games
 

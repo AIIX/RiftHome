@@ -32,6 +32,12 @@ std::optional<HdrImage> loadRadianceHdr(const QString &path);
 float exposureFor(const HdrImage &image, float key = 0.18f);
 
 /*!
+ * A highlight rolled off: values up to 4 (four times white) as they are, brighter ones approaching @p limit smoothly,
+ * never past it (a sun does not set the runtime's peak). @p limit at most 4: none, only half floats' range.
+ */
+float highlightShoulder(float v, float limit);
+
+/*!
  * As RGBA 16-bit floats (DRM ABGR16161616F byte order: R, G, B, A halves), times @p scale, halved in size until at most
  * @p maxWidth wide (box filter), alpha 1. @p width and @p height get the result's size.
  */

@@ -134,7 +134,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 		'apt-get update >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
 		 build-essential cmake ninja-build pkg-config dpkg-dev file qt6-base-dev qt6-base-private-dev qt6-declarative-dev \
 		 libwlroots-0.20-dev libwayland-dev wayland-protocols libxkbcommon-dev libdrm-dev libpixman-1-dev libopenxr-dev \
-		 libvulkan-dev glslc libpolkit-agent-1-dev libxcb1-dev libegl-dev libgl-dev >/dev/null' >/dev/null
+		 libvulkan-dev glslc libpolkit-agent-1-dev libxcb1-dev libegl-dev libgl-dev zlib1g-dev >/dev/null' >/dev/null
 	docker commit "$IMAGE-make" "$IMAGE" >/dev/null
 	docker rm "$IMAGE-make" >/dev/null
 fi

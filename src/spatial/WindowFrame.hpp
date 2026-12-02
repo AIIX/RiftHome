@@ -23,6 +23,7 @@ enum class FrameControl {
     Size,
     Keyboard, //!< the virtual keyboard (its icon; the button is in the dock)
     Cinema, //!< the window alone, large, the room dimmed
+    Stereo, //!< 3D on or off: a 3D film's two pictures each eye its own, other video made 3D (only once 3D is set up)
     Minimize, //!< hidden in the room until Home's running apps bring it back
     Close,
     Tilt,
@@ -42,6 +43,9 @@ enum class FrameControl {
     AspectImax, //!< IMAX: digital IMAX and IMAX Enhanced, 1.90:1
     Aspect2, //!< Streaming: many streaming originals, 2:1
     Aspect239, //!< Scope: most big films (also called 2.35 or 2.40), 2.39:1
+    // After the shapes, apart: the film's colours (mpv's cinema screen, kColourOrder).
+    ColourOriginal, //!< as the film has them
+    ColourVibrant, //!< blues, greens and hazel's green-gold more vivid (Color::vibrant)
 };
 
 constexpr int kAspects = 8;
@@ -53,6 +57,11 @@ constexpr std::array<FrameControl, kAspects> kAspectOrder{FrameControl::AspectOr
 constexpr std::array<float, kAspects> kAspectValues{0.0f, 4.0f / 3.0f, 1.43f, 16.0f / 9.0f, 1.85f, 1.90f, 2.0f, 2.39f};
 //! The index of @p control in kAspectOrder, -1 when it is not a shape.
 int aspectIndex(FrameControl control);
+constexpr int kColours = 2;
+//! The row's colour buttons, after its shapes: the film's own colours, vibrant ones.
+constexpr std::array<FrameControl, kColours> kColourOrder{FrameControl::ColourOriginal, FrameControl::ColourVibrant};
+//! The row's button @p control is: its shapes 0 to kAspects - 1, then its colours; -1 when it is not in the row.
+int rowIndex(FrameControl control);
 /*!
  * The cinema screen's pixels for @p aspect: as large as fits a UHD picture (@p frameWidth x @p frameHeight), even
  * numbers: a 4K film's own pixels whatever its shape (2.39:1: 3840 x 1606; 4:3: 2880 x 2160).
@@ -73,10 +82,40 @@ float shapeWidthInFrame(float aspect, float width, float height);
  */
 int shapeLit(int width, int height, int naturalWidth, int naturalHeight);
 
-constexpr int kMenuButtons = 7;
+constexpr int kMenuButtons = 8;
 //! The menu's buttons, top to bottom (the keyboard is in the dock: one keyboard, for the focused window).
-constexpr std::array<FrameControl, kMenuButtons> kMenuOrder{FrameControl::Follow, FrameControl::Main,     FrameControl::Pin,  FrameControl::Size,
-                                                           FrameControl::Cinema, FrameControl::Minimize, FrameControl::Close};
+constexpr std::array<FrameControl, kMenuButtons> kMenuOrder{FrameControl::Follow, FrameControl::Main,     FrameControl::Pin,      FrameControl::Size,
+                                                           FrameControl::Cinema, FrameControl::Stereo, FrameControl::Minimize, FrameControl::Close};
+//! The menu has its 3D button: 3D video is set up (Settings, Display & Room, 3D setup: a runtime and its model). Set with
+//! the settings.
+inline bool menuHas3d = false;
+//! How many buttons the menu has: kMenuOrder, without the 3D one while 3D is not set up.
+constexpr int menuButtons(bool with3d)
+{
+    return with3d ? kMenuButtons : kMenuButtons - 1;
+}
+inline int menuButtons()
+{
+    return menuButtons(menuHas3d);
+}
+//! The menu's button at @p index, top to bottom (None past the last).
+constexpr FrameControl menuControl(int index, bool with3d)
+{
+    int shown = 0;
+    for (FrameControl control : kMenuOrder) {
+        if (control == FrameControl::Stereo && !with3d) {
+            continue;
+        }
+        if (shown++ == index) {
+            return control;
+        }
+    }
+    return FrameControl::None;
+}
+inline FrameControl menuControl(int index)
+{
+    return menuControl(index, menuHas3d);
+}
 
 //! A rectangle in the window's plane: its centre and size in metres, window-local (origin at the window's centre,
 //! x right, y up).
@@ -104,7 +143,8 @@ struct FrameLayout {
     float windowHeight = 0.0f;
     float cornerRadius = 0.0f; //!< the window's rounded corners, metres
     FrameRect menu;
-    std::array<FrameRect, kMenuButtons> buttons; //!< kMenuOrder
+    bool with3d = false; //!< its menu has the 3D button (menuHas3d when it was computed)
+    std::array<FrameRect, kMenuButtons> buttons; //!< menuControl(i, with3d), top to bottom (the first menuButtons(with3d))
     FrameRect tilt;
     FrameRect resetTilt; //!< the dot above the tilt bar
     FrameRect grab;
@@ -115,6 +155,7 @@ struct FrameLayout {
     FrameRect lock; //!< the padlock at its left end (also where the slider is not drawn)
     FrameRect aspectBar; //!< cinema mode's row of shapes, under the grab bar
     std::array<FrameRect, kAspects> aspects; //!< its buttons, kAspectOrder
+    std::array<FrameRect, kColours> colours; //!< its colour buttons after them, apart (kColourOrder)
     bool aspectsShown = false; //!< the row is there and takes the ray (cinema mode's screen: showAspects())
     FrameRect hover; //!< the window, its controls and a margin around them
 
@@ -164,6 +205,8 @@ struct FrameLayout {
     static constexpr float kAspectButton = 0.092f; //!< a shape button's width: its outline, its name, its ratio
     static constexpr float kAspectOriginalButton = 0.12f; //!< Original's, wider ("Original" and the film's ratio)
     static constexpr float kAspectHeight = 0.084f; //!< the row's height (three rows: outline, name, ratio)
+    static constexpr float kColourButton = 0.092f; //!< a colour button's width (its swatch, its name, "colours")
+    static constexpr float kColourGap = 0.024f; //!< between the shapes and the colours
 };
 
 } // namespace RiftHome::Spatial

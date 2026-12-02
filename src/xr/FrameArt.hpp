@@ -48,12 +48,14 @@ enum class SizeAction {
 };
 
 struct Menu {
-    int hovered = -1; //!< button index (Spatial::kMenuOrder), -1: none
+    int hovered = -1; //!< button index (Spatial::menuControl()), -1: none
     int pressed = -1;
     bool follow = false;
     bool pinned = false;
     bool keyboard = false; //!< the virtual keyboard is open
     bool cinema = false; //!< the window is in cinema mode
+    bool stereo = false; //!< its 3D is on
+    bool with3d = false; //!< the 3D button is there (Spatial::menuHas3d)
     SizeAction size = SizeAction::Maximize;
     bool operator==(const Menu &) const = default;
 };
@@ -88,6 +90,7 @@ struct Dock {
     bool reclined = false; //!< the arrangement turned to the view (recline)
     bool settings = false; //!< the Settings window is open
     bool gamepad = false; //!< game mode is on
+    bool liveView = false; //!< the live view is on
     int notifications = 0; //!< how many: a badge on the bell
     bool notificationsOpen = false; //!< their list shows
     int network = 0; //!< LayerBridge::Network: 0 unknown, 1 disconnected, 2 wired, 3 Wi-Fi
@@ -145,11 +148,13 @@ constexpr float kLabelWidth = 0.30f; //!< frame units ("Stop following" whole at
 constexpr float kLabelHeight = 0.058f;
 /*!
  * Cinema mode's row of shapes under the screen (Spatial::kAspectOrder): each its outline, its name and its ratio
- * (Original: the film's own, @p original "2.39:1" of @p originalAspect; empty: not known, dimmed). One look a meaning:
- * the screen's shape now (@p lit, Spatial::shapeLit; -1: none) solid, as the menu's buttons that are on; the one the
- * ray is on (@p hovered) only outlined; @p pressed a little filled; the others plain.
+ * (Original: the film's own, @p original "2.39:1" of @p originalAspect; empty: not known, dimmed); after them, apart,
+ * the film's colours (Spatial::kColourOrder: a swatch of blue, green and hazel, muted or vivid). One look a meaning:
+ * the screen's shape now (@p lit, Spatial::shapeLit; -1: none) and its colours (@p colourLit: 0 the film's own, 1
+ * vibrant) solid, as the menu's buttons that are on; the one the ray is on (@p hovered, Spatial::rowIndex) only
+ * outlined; @p pressed a little filled; the others plain.
  */
-QImage aspectBar(int lit, int hovered, int pressed, const QString &original, float originalAspect, Theme theme);
+QImage aspectBar(int lit, int colourLit, int hovered, int pressed, const QString &original, float originalAspect, Theme theme);
 //! A window's numbers above its resize button (pointed at or dragged): up to three lines on glass, a degree's text; a
 //! line too long for it is drawn smaller to fit (never cut short).
 QImage stats(const QStringList &lines, Theme theme);

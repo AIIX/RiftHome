@@ -7,12 +7,14 @@
 #include "spatial/SpatialLayout.hpp"
 #include "spatial/Dock.hpp"
 #include "spatial/Gamepad.hpp"
+#include "spatial/LiveView.hpp"
 #include "spatial/LauncherGrid.hpp"
 #include "spatial/NotificationPanel.hpp"
 #include "spatial/WindowFrame.hpp"
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QRandomGenerator>
 #include <QTest>
 
 #include <cmath>
@@ -668,6 +670,211 @@ private Q_SLOTS:
         QVERIFY((layout.windows().at(1).pose.position - put).length() < 0.001f);
     }
 
+    /*!
+     * A window coming back to its app's remembered place never opens hidden behind another window there: Stremio's
+     * external mpv (remembered straight ahead, 3.5 m) opened behind Stremio's window (straight ahead, 2.8 m) and played
+     * unseen until Home brought it in front. The window in the way moves aside and comes back when the new one closes;
+     * a window behind the new one stays (a dialog in front of its app does not push the app away). The places are
+     * real saved ones.
+     */
+    void aWindowNeverOpensHiddenBehindAnother()
+    {
+        const auto place = [](QJsonArray position, double scale, double yaw) {
+            return QJsonObject{{QStringLiteral("position"), position}, {QStringLiteral("scale"), scale}, {QStringLiteral("pixelScale"), 2.0},
+                               {QStringLiteral("yaw"), yaw}};
+        };
+        QJsonObject windows;
+        windows.insert(QStringLiteral("com.stremio.Stremio"), place({0.0872, 0.1696, -2.7811}, 0.755, -0.0199));
+        windows.insert(QStringLiteral("mpv"), place({-0.1132, 0.1955, -3.4985}, 0.9375, 0.028));
+        windows.insert(QStringLiteral("dialog"), place({0.05, 0.1, -2.2}, 0.5, 0.0));
+        SpatialLayout layout;
+        layout.load(QJsonObject{{QStringLiteral("version"), 2}, {QStringLiteral("windows"), windows}});
+        const WindowInfo stremioInfo{2, "com.stremio.Stremio", 2400, 1500, false, 2.0f};
+        layout.sync({stremioInfo}, headAt());
+        const Vec3 stremio = layout.windows().at(2).pose.position;
+        QVERIFY(near(stremio, {0.0872f, 0.1696f, -2.7811f}, 0.01f));
+        const auto hiddenBy = [&](int windowId) {
+            const SpatialWindow &window = layout.windows().at(windowId);
+            const float distance = std::hypot(window.pose.position.x, window.pose.position.z);
+            const float half = std::atan(layout.widthMeters(window) / 2.0f / distance);
+            for (const auto &[id, other] : layout.windows()) {
+                const float d = std::hypot(other.pose.position.x, other.pose.position.z);
+                const float otherHalf = std::atan(layout.widthMeters(other) / 2.0f / d);
+                if (id != windowId && d < distance - 0.1f
+                    && std::fabs(angleDifference(azimuthOf(other.pose.position), azimuthOf(window.pose.position))) < half + otherHalf) {
+                    return id;
+                }
+            }
+            return 0;
+        };
+        layout.sync({stremioInfo, {3, "mpv", 1920, 802, false, 2.0f}}, headAt());
+        QVERIFY(near(layout.windows().at(3).pose.position, {-0.1132f, 0.1955f, -3.4985f}, 0.01f)); // at its own place
+        QCOMPARE(hiddenBy(3), 0);
+        // The film's window closes: Stremio's is back where it was.
+        layout.sync({stremioInfo}, headAt());
+        QVERIFY(near(layout.windows().at(2).pose.position, stremio));
+        // A window opening in front of another (nearer) leaves it where it is.
+        layout.sync({stremioInfo, {4, "dialog", 1200, 800, false, 2.0f}}, headAt());
+        QVERIFY(near(layout.windows().at(2).pose.position, stremio));
+        QCOMPARE(hiddenBy(4), 0);
+    }
+
+    /*!
+     * A live picture that arrives late is placed where the head looked when it was taken: the history gives the head at
+     * any moment between two frames (position and turn in between), the oldest or newest outside them, and forgets what
+     * is older than a second.
+     */
+    void poseHistoryGivesTheHeadWhenAPictureWasTaken()
+    {
+        using namespace std::chrono_literals;
+        PoseHistory history;
+        QVERIFY(!history.at(PoseHistory::Clock::now()));
+        const PoseHistory::Clock::time_point t0{};
+        history.add(t0 + 100ms, {Quat::fromYaw(0.0f), {0.0f, 1.6f, 0.0f}});
+        history.add(t0 + 110ms, {Quat::fromYaw(radians(20.0f)), {0.1f, 1.6f, 0.0f}});
+        history.add(t0 + 105ms, {Quat::fromYaw(radians(90.0f)), {}}); // not later: ignored
+        const Pose between = *history.at(t0 + 105ms);
+        QVERIFY(near(between.position, {0.05f, 1.6f, 0.0f}));
+        QVERIFY(near(azimuthOf(between.forward()), azimuthOf(Quat::fromYaw(radians(10.0f)).rotate({0, 0, -1}))));
+        QVERIFY(near(history.at(t0)->position, {0.0f, 1.6f, 0.0f})); // before: the oldest
+        QVERIFY(near(history.at(t0 + 1s)->position, {0.1f, 1.6f, 0.0f})); // after: the newest
+        history.add(t0 + 2s, {Quat{}, {1.0f, 1.6f, 0.0f}});
+        history.add(t0 + 2010ms, {Quat{}, {2.0f, 1.6f, 0.0f}});
+        QVERIFY(near(history.at(t0 + 100ms)->position, {1.0f, 1.6f, 0.0f})); // the first second's are gone
+    }
+
+    //! A camera's picture where it looked: straight ahead at the distance, as wide as its angle, facing the camera;
+    //! turned over (upside down) about its middle; following the camera's turn.
+    void liveViewQuadIsWhereTheCameraLooked()
+    {
+        const Pose eye{Quat{}, {0.0f, 1.6f, 0.0f}};
+        LiveQuad quad = liveViewQuad(eye, 54.0f, 1296.0f / 972.0f, 2.5f);
+        QVERIFY(near(quad.pose.position, {0.0f, 1.6f, -2.5f}));
+        QVERIFY(near(quad.width, 2.0f * 2.5f * std::tan(radians(27.0f))));
+        QVERIFY(near(quad.height, quad.width * 972.0f / 1296.0f));
+        QVERIFY(near(quad.pose.orientation.rotate({0, 0, 1}), {0.0f, 0.0f, 1.0f})); // its front towards the camera
+        quad = liveViewQuad(eye, 54.0f, 4.0f / 3.0f, 2.5f, 180.0f);
+        QVERIFY(near(quad.pose.orientation.rotate({1, 0, 0}), {-1.0f, 0.0f, 0.0f}));
+        QVERIFY(near(quad.pose.orientation.rotate({0, 1, 0}), {0.0f, -1.0f, 0.0f}));
+        QVERIFY(near(quad.pose.position, {0.0f, 1.6f, -2.5f}));
+        const Pose turned{Quat::fromYaw(radians(90.0f)), {0.0f, 1.6f, 0.0f}}; // looking left (-X)
+        quad = liveViewQuad(turned, 54.0f, 4.0f / 3.0f, 2.0f);
+        QVERIFY(near(quad.pose.position, {-2.0f, 1.6f, 0.0f}));
+    }
+
+    /*!
+     * A camera on the headset's front (7 cm before the eyes' middle) and a head turning 30 degrees left about the neck
+     * (the eyes' middle 12 cm before it and 10 cm above): the camera is where the head's pose puts it, turned with it.
+     * A thing in the room 2 m before the camera, off its middle: through its picture placed from where the camera was,
+     * exactly where it is. Placed from the home spot (where the eyes were before the turn), it is 2 degrees off as the
+     * eyes see it: the room slides against the windows by about 7 % of every turn.
+     */
+    void aHeadsetCamerasPictureIsPlacedFromWhereItWas()
+    {
+        const Vec3 neck{0.0f, 1.5f, 0.0f}, eyesFromNeck{0.0f, 0.1f, -0.12f}, offset{0.0f, 0.0f, -0.07f};
+        const Quat turn = Quat::fromYaw(radians(30.0f));
+        const Pose head{turn, neck + turn.rotate(eyesFromNeck)};
+        const Pose camera = headsetCamera(head, offset, Quat{});
+        QVERIFY(near(camera.position, head.position + turn.rotate(offset)));
+        QVERIFY(near(camera.orientation.rotate({0, 0, -1}), turn.rotate({0, 0, -1})));
+        const Quat tilt = Quat::fromPitch(radians(2.0f)); // turned on the headset: the head's turn, then its own
+        QVERIFY(near(headsetCamera(head, offset, tilt).orientation.rotate({0, 0, -1}), (turn * tilt).rotate({0, 0, -1})));
+        QVERIFY(near(headsetCamera(head, offset, tilt).position, camera.position)); // its place is the headset's
+        // The thing on the picture's plane 2 m out, where its pixel is (x right, y up from the picture's middle).
+        const float distance = 2.0f;
+        const Vec3 seen{0.4f, -0.2f, -distance};
+        const Vec3 thing = camera.transform(seen);
+        const Vec3 onPicture{seen.x, seen.y, 0.0f};
+        const LiveQuad placed = liveViewQuad(camera, 100.0f, 16.0f / 9.0f, distance);
+        QVERIFY((placed.pose.transform(onPicture) - thing).length() < 1e-4f);
+        // From the home spot instead (the eyes before the turn): off as the eyes see it.
+        const Pose home{Quat{}, neck + eyesFromNeck};
+        const LiveQuad fromHome = liveViewQuad(Pose{camera.orientation, home.position}, 100.0f, 16.0f / 9.0f, distance);
+        const Vec3 toThing = (thing - head.position).normalized();
+        const Vec3 toDrawn = (fromHome.pose.transform(onPicture) - head.position).normalized();
+        const float off = std::acos(std::clamp(toThing.dot(toDrawn), -1.0f, 1.0f)) * 180.0f / float(M_PI);
+        QVERIFY2(off > 1.8f && off < 2.4f, qPrintable(QString::number(off)));
+    }
+
+    /*!
+     * A camera on the headset: a head turning left and right and nodding, tracked at 90 Hz; the camera's frames 62 a
+     * second, arriving 104 ms after they were taken, its lens 600 pixels a radian; their shifts (with half a pixel of
+     * noise) are the head's turns between the moments they were taken. Measured back: their age (to the 5 ms step) and
+     * the lens; the same for a camera mounted a quarter turn; nothing when the head does not turn or the shifts are not
+     * the head's (a moving scene). Frames stamped with when their first row was taken (their middle row 8 ms later):
+     * an age of -8 ms, found among negative ones. Frames arriving 80 to 120 ms late at random (a network sending lost
+     * packets again): no one age fits them as well as the stamps do.
+     */
+    void liveCalibrationFindsTheFramesAgeAndTheLens()
+    {
+        using Clock = PoseHistory::Clock;
+        const Clock::time_point t0 = Clock::time_point{} + std::chrono::seconds(10);
+        const auto at = [&](double seconds) {
+            return t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+        };
+        const auto headAt = [](double t, bool still) {
+            const float yaw = still ? 0.0f : float(0.6 * std::sin(2.0 * M_PI * 0.4 * t));
+            const float pitch = still ? 0.0f : float(0.2 * std::sin(2.0 * M_PI * 0.27 * t + 1.0));
+            return Pose{Quat::fromYaw(yaw) * Quat::fromPitch(pitch), {0.0f, 1.6f, 0.0f}};
+        };
+        enum class Times { Arrival, Stamped, Jittered };
+        const auto measure = [&](bool still, int mount, bool scene, Times times = Times::Arrival) {
+            PoseHistory heads(std::chrono::seconds(25));
+            for (int i = 0; i < 13 * 90; ++i) {
+                heads.add(at(i / 90.0), headAt(i / 90.0, still));
+            }
+            QRandomGenerator random(11);
+            std::vector<MotionSample> samples;
+            const double f = 600.0, age = 0.104;
+            for (int k = 1; k < 11 * 62; ++k) {
+                const double taken = 0.5 + k / 62.0, before = 0.5 + (k - 1) / 62.0;
+                Quat r = headAt(before, still).orientation.conjugate() * headAt(taken, still).orientation;
+                const double yaw = 2.0 * r.y, pitch = 2.0 * r.x; // small turns: the rotation vector
+                double dx = f * yaw, dy = f * pitch;
+                if (mount == 90) {
+                    std::swap(dx, dy);
+                    dx = -dx;
+                }
+                if (scene) {
+                    dx = random.bounded(20.0) - 10.0;
+                    dy = random.bounded(20.0) - 10.0;
+                }
+                const float sx = float(dx + random.bounded(1.0) - 0.5), sy = float(dy + random.bounded(1.0) - 0.5);
+                if (times == Times::Stamped) {
+                    samples.push_back({at(before - 0.008), at(taken - 0.008), sx, sy});
+                } else if (times == Times::Jittered) {
+                    const double late = 0.08 + random.bounded(0.04);
+                    const double lateBefore = samples.empty() ? late : std::chrono::duration<double>(samples.back().current - at(before)).count();
+                    samples.push_back({at(before + lateBefore), at(taken + late), sx, sy});
+                } else {
+                    samples.push_back({at(before + age), at(taken + age), sx, sy});
+                }
+            }
+            if (times == Times::Stamped) {
+                return calibrateLiveView(samples, heads, std::chrono::milliseconds(60), std::chrono::milliseconds(2), 40, 0.6f, std::chrono::milliseconds(-60));
+            }
+            return calibrateLiveView(samples, heads, std::chrono::milliseconds(300), std::chrono::milliseconds(5), 40, times == Times::Jittered ? 0.0f : 0.6f);
+        };
+        for (int mount : {0, 90}) {
+            const std::optional<LiveCalibration> c = measure(false, mount, false);
+            QVERIFY(c);
+            QVERIFY2(std::abs(c->delayMs - 104.0f) <= 5.0f, qPrintable(QString::number(c->delayMs)));
+            QVERIFY2(std::abs(c->pixelsPerRadian - 600.0f) < 18.0f, qPrintable(QString::number(c->pixelsPerRadian)));
+            QVERIFY(c->fit > 0.95f);
+            QVERIFY2(std::abs(std::abs(c->mountDegrees) - float(mount)) < 5.0f, qPrintable(QString::number(c->mountDegrees)));
+        }
+        QVERIFY(near(fovDegreesFor(600.0f, 640), 56.15f, 0.05f));
+        QVERIFY(!measure(true, 0, false)); // the head still: nothing to measure by
+        QVERIFY(!measure(false, 0, true)); // the shifts are not the head's
+        const std::optional<LiveCalibration> stamped = measure(false, 0, false, Times::Stamped);
+        QVERIFY(stamped);
+        QVERIFY2(std::abs(stamped->delayMs + 8.0f) <= 2.0f, qPrintable(QString::number(stamped->delayMs)));
+        QVERIFY(stamped->fit > 0.95f);
+        const std::optional<LiveCalibration> jittered = measure(false, 0, false, Times::Jittered);
+        QVERIFY(jittered);
+        QVERIFY2(jittered->fit < stamped->fit - 0.05f, qPrintable(QStringLiteral("%1 %2").arg(jittered->fit).arg(stamped->fit)));
+    }
+
     void newWindowOpensWhereTheUserLooks()
     {
         SpatialLayout layout;
@@ -795,6 +1002,174 @@ private Q_SLOTS:
             layout.updateFollow(headAt(60.0f), 0.01f);
         }
         QVERIFY(near(azimuthOf(layout.windows().at(1).pose.position), radians(60.0f), radians(2.0f)));
+    }
+
+    //! An app whose window follows by default and opens wide (a camera's): the first time, in front of the user, that
+    //! wide, following (it comes along as the user turns); another app's window as before.
+    void anAppsWindowCanFollowAndOpenWideTheFirstTime()
+    {
+        SpatialLayout layout;
+        layout.setAppWindowDefaults("org.example.camera", 2.8f, true);
+        layout.sync({{1, "org.example.camera", 1536, 864}}, headAt(30.0f));
+        const SpatialWindow &camera = layout.windows().at(1);
+        QVERIFY(camera.follow);
+        QVERIFY(near(layout.widthMeters(camera), 2.8f, 0.01f));
+        QVERIFY(near(azimuthOf(camera.pose.position), radians(30.0f), radians(1.0f))); // where the user looks
+        for (int i = 0; i < 300; ++i) {
+            layout.updateFollow(headAt(90.0f), 0.01f);
+        }
+        QVERIFY(near(azimuthOf(layout.windows().at(1).pose.position), radians(90.0f), radians(2.0f)));
+        layout.sync({{1, "org.example.camera", 1536, 864}, {2, "konsole", 800, 500}}, headAt(90.0f));
+        QVERIFY(!layout.windows().at(2).follow);
+        QVERIFY(near(layout.widthMeters(layout.windows().at(2)), 0.8f, 0.01f));
+        // Remembered small, aside and not following (a user's changes in an earlier session): it opens again in front,
+        // that wide, following.
+        QVERIFY(!layout.toggleFollow(1, headAt(90.0f)));
+        layout.sync({{2, "konsole", 800, 500}}, headAt(90.0f)); // closed: remembered as it was
+        layout.sync({{2, "konsole", 800, 500}, {3, "org.example.camera", 1536, 864}}, headAt(-40.0f));
+        const SpatialWindow &again = layout.windows().at(3);
+        QVERIFY(again.follow);
+        QVERIFY(near(layout.widthMeters(again), 2.8f, 0.01f));
+        QVERIFY(near(azimuthOf(again.pose.position), radians(-40.0f), radians(1.0f)));
+        // With a distance: that far straight ahead, behind the other windows.
+        SpatialLayout behind;
+        behind.setAppWindowDefaults("org.example.camera", 7.6f, true, 3.2f);
+        behind.sync({{1, "konsole", 800, 500}}, headAt());
+        behind.sync({{1, "konsole", 800, 500}, {2, "org.example.camera", 1536, 864}}, headAt());
+        const auto across = [](Vec3 v) {
+            return std::hypot(v.x, v.z);
+        };
+        const float dCamera = across(behind.windows().at(2).pose.position - headAt().position);
+        const float dKonsole = across(behind.windows().at(1).pose.position - headAt().position);
+        QVERIFY2(near(dCamera, 3.2f, 0.01f) && dCamera > dKonsole + 1.0f, qPrintable(QString("%1 %2").arg(dCamera).arg(dKonsole)));
+        QVERIFY(behind.windows().at(2).backdrop && near(behind.widthMeters(behind.windows().at(2)), 7.6f, 0.01f));
+        // A backdrop goes where the user looks (eased), the other windows stay.
+        const Vec3 konsoleAt = behind.windows().at(1).pose.position;
+        for (int i = 0; i < 100; ++i) {
+            behind.updateFollow(headAt(60.0f), 0.011f);
+        }
+        QVERIFY(near(azimuthOf(behind.windows().at(2).pose.position - headAt().position), radians(60.0f), radians(1.0f)));
+        QVERIFY(near(behind.windows().at(1).pose.position, konsoleAt));
+        // In a room (a picture's sphere, 4.75 m) its corners reach past it: it stays as wide (kept in, it shrank every
+        // frame to nothing).
+        behind.setRoomBound(headAt().position, 4.75f);
+        for (int i = 0; i < 200; ++i) {
+            behind.updateFollow(headAt(60.0f), 0.011f);
+            behind.keepWindowsInRoom();
+        }
+        QVERIFY2(near(behind.widthMeters(behind.windows().at(2)), 7.6f, 0.01f), qPrintable(QString::number(behind.widthMeters(behind.windows().at(2)))));
+    }
+
+    /*!
+     * A user who sat down elsewhere: windows laid out from the home spot, the user then 0.8 m forward and 0.4 m to the left.
+     * The window on the right faced the home spot: from the seat it was turned about 20 degrees away (its far edge
+     * further), read as slanted against the real room. Settled for 1.5 s there: every window faces the seat; before
+     * that, or after only a small move, they stay as they were; windows stay where they stand.
+     */
+    //! A 3D film's two pictures: each eye its half, the left (top) one the left eye's; a full picture each (a frame twice
+    //! a film's width or height) at the film's own shape, a half one each over the whole window; the menu's 3D button
+    //! goes off, side by side, top and bottom, off, for that window only.
+    void stereoGivesEachEyeItsHalf()
+    {
+        const PixelRect all{0, 0, 3840, 2160};
+        QCOMPARE(eyeRect(Stereo::Off, 0, all), all);
+        QCOMPARE(eyeRect(Stereo::Off, 1, all), all);
+        QCOMPARE(eyeRect(Stereo::SideBySide, 0, all), (PixelRect{0, 0, 1920, 2160}));
+        QCOMPARE(eyeRect(Stereo::SideBySide, 1, all), (PixelRect{1920, 0, 1920, 2160}));
+        QCOMPARE(eyeRect(Stereo::TopBottom, 0, all), (PixelRect{0, 0, 3840, 1080}));
+        QCOMPARE(eyeRect(Stereo::TopBottom, 1, all), (PixelRect{0, 1080, 3840, 1080}));
+        QCOMPARE(eyeRect(Stereo::SideBySide, 1, {10, 20, 100, 50}), (PixelRect{60, 20, 50, 50})); // a part shown: its halves
+        // Half pictures (a film's own shape, each eye squeezed): the whole window each; full ones: half of it.
+        QCOMPARE(eyeScale(Stereo::SideBySide, 1920, 1080), (std::pair{1.0f, 1.0f}));
+        QCOMPARE(eyeScale(Stereo::SideBySide, 1920, 803), (std::pair{1.0f, 1.0f})); // a scope film, half each
+        QCOMPARE(eyeScale(Stereo::SideBySide, 3840, 1080), (std::pair{0.5f, 1.0f}));
+        QCOMPARE(eyeScale(Stereo::SideBySide, 2880, 1080), (std::pair{0.5f, 1.0f})); // 4:3, full each
+        QCOMPARE(eyeScale(Stereo::TopBottom, 1920, 1080), (std::pair{1.0f, 1.0f}));
+        QCOMPARE(eyeScale(Stereo::TopBottom, 1920, 2160), (std::pair{1.0f, 0.5f}));
+        QCOMPARE(eyeScale(Stereo::TopBottom, 3840, 3212), (std::pair{1.0f, 0.5f})); // a scope film, full each
+        QCOMPARE(eyeScale(Stereo::TopBottom, 1440, 1080), (std::pair{1.0f, 1.0f})); // 4:3, half each
+        QCOMPARE(eyeScale(Stereo::Off, 3840, 1080), (std::pair{1.0f, 1.0f}));
+        // The menu's button, per window: on or off; what it shows is what was found in the picture.
+        SpatialLayout layout;
+        layout.sync({{1, "mpv", 1920, 1080}, {2, "firefox", 1000, 700}}, headAt());
+        QVERIFY(!layout.windows().at(1).video3d);
+        QCOMPARE(layout.windows().at(1).stereo, Stereo::Off);
+        QVERIFY(layout.toggleVideo3d(1));
+        QVERIFY(layout.windows().at(1).video3d);
+        QVERIFY(!layout.windows().at(2).video3d);
+        layout.setStereo(1, Stereo::TopBottom); // a 3D film found in it
+        QCOMPARE(layout.windows().at(1).stereo, Stereo::TopBottom);
+        QVERIFY(!layout.toggleVideo3d(1));
+        QCOMPARE(layout.windows().at(1).stereo, Stereo::Off); // off: forgotten
+        QVERIFY(!layout.toggleVideo3d(9)); // no such window
+    }
+
+    void theLiveViewHasADockButtonAndAnActionOnlyWithALiveSource()
+    {
+        // (DockItem, DockLayout: this file's namespace)
+        // Without a live source: the dock as it was, no eye on it.
+        DockLayout::liveViewShown = false;
+        const float without = DockLayout::width();
+        QCOMPARE(DockLayout::rect(DockItem::LiveView).width, 0.0f);
+        for (float x = -DockLayout::width() / 2.0f; x <= DockLayout::width() / 2.0f; x += 0.002f) {
+            QVERIFY(DockLayout::itemAt(x, 0.0f) != DockItem::LiveView);
+        }
+        // With one: an eye between game mode and the screenshot, the dock a button wider.
+        DockLayout::liveViewShown = true;
+        QVERIFY(std::fabs(DockLayout::width() - (without + DockLayout::kButton)) < 1e-6f);
+        const auto eye = DockLayout::rect(DockItem::LiveView);
+        QVERIFY(DockLayout::rect(DockItem::Gamepad).x < eye.x && eye.x < DockLayout::rect(DockItem::Screenshot).x);
+        QCOMPARE(DockLayout::itemAt(eye.x, eye.y), DockItem::LiveView);
+        QVERIFY(DockLayout::rect(DockItem::VolumeUp).x + DockLayout::kButton / 2.0f <= DockLayout::width() / 2.0f);
+        DockLayout::liveViewShown = false;
+        // Its action: unbound by default, named and kept like the others.
+        QVERIFY(ButtonMap::defaults().bindings(ButtonAction::LiveView).empty());
+        QCOMPARE(ButtonMap::name(ButtonAction::LiveView), QStringLiteral("liveView"));
+        ButtonMap map = ButtonMap::defaults();
+        QVERIFY(!map.assign(ButtonAction::LiveView, bind(ControllerInput::RightSecondary))); // taken from no other action
+        QCOMPARE(ButtonMap::fromJson(map.toJson()).bindings(ButtonAction::LiveView), (std::vector<Binding>{bind(ControllerInput::RightSecondary)}));
+    }
+
+    void windowsOpenAndComeInFacingTheUser()
+    {
+        // A window remembered turned away (19 degrees aside, facing straight ahead: moved in by a room's bound, or
+        // grabbed from elsewhere) opens facing the user; one brought in by the room's bound turns to the user too.
+        const auto turnedAway = [](const SpatialWindow &w, Vec3 eye) {
+            const Vec3 normal = w.pose.orientation.rotate({0.0f, 0.0f, 1.0f});
+            const Vec3 toEye = (eye - w.pose.position);
+            const float a = std::atan2(normal.x, normal.z) - std::atan2(toEye.x, toEye.z);
+            return std::fabs(std::remainder(a, 2.0f * float(M_PI))) * 180.0f / float(M_PI);
+        };
+        QJsonObject state;
+        Vec3 home;
+        {
+            SpatialLayout layout;
+            layout.setArrangementCurve(1.0f);
+            layout.sync({{1, "firefox", 1000, 700}}, headAt());
+            home = layout.home().position;
+            state = layout.save();
+        }
+        QJsonObject windows = state.value(QStringLiteral("windows")).toObject();
+        QJsonObject firefox = windows.value(QStringLiteral("firefox")).toObject();
+        QVERIFY(!firefox.isEmpty());
+        firefox.insert(QStringLiteral("position"), QJsonArray{-0.688, -0.256, -2.009});
+        firefox.insert(QStringLiteral("yaw"), -0.0175);
+        windows.insert(QStringLiteral("firefox"), firefox);
+        state.insert(QStringLiteral("windows"), windows);
+        SpatialLayout layout;
+        layout.setArrangementCurve(1.0f);
+        layout.load(state);
+        layout.sync({{1, "firefox", 1000, 700}}, headAt());
+        const float opened = turnedAway(layout.windows().at(1), layout.home().position);
+        QVERIFY2(opened < 0.5f, qPrintable(QString::number(opened)));
+        // Brought in by a room 1.5 m across: facing the user where it now stands.
+        layout.setRoomBound(layout.home().position, 1.5f);
+        layout.keepWindowsInRoom();
+        const SpatialWindow &in = layout.windows().at(1);
+        QVERIFY((in.pose.position - layout.home().position).length() < 1.6f);
+        const float broughtIn = turnedAway(in, layout.home().position);
+        QVERIFY2(broughtIn < 0.5f, qPrintable(QString::number(broughtIn)));
+        Q_UNUSED(home);
     }
 
     void followingWindowsMoveAsOneGroup()
@@ -1395,6 +1770,48 @@ private Q_SLOTS:
         layout.setCinemaShape(7, 100, 100, 1.0f);
     }
 
+    //! The film's colours: two buttons after the shapes, apart from them, each hit where it is drawn; the shapes' still
+    //! theirs. Vibrant is remembered for the app: its next window (the next film), and after a restart.
+    void cinemaColours()
+    {
+        FrameLayout f = FrameLayout::compute(3.6f, 2.025f, 0.05f, 3.5f);
+        f.showAspects();
+        const FrameRect &last = f.aspects[kAspects - 1];
+        QVERIFY(f.colours[0].x - f.colours[0].width / 2.0f > last.x + last.width / 2.0f + 0.01f * f.unit); // apart
+        QVERIFY(near(f.colours[0].y, last.y) && near(f.aspectBar.x, 0.0f)); // one row, centred as a whole
+        QVERIFY(near(f.colours[1].x + f.colours[1].width / 2.0f, f.aspectBar.x + f.aspectBar.width / 2.0f)); // its right end
+        for (int i = 0; i < kColours; ++i) {
+            QCOMPARE(f.hit(f.colours[i].x, f.colours[i].y), kColourOrder[i]);
+            QCOMPARE(rowIndex(kColourOrder[i]), kAspects + i);
+            QCOMPARE(aspectIndex(kColourOrder[i]), -1); // not a shape
+        }
+        for (int i = 0; i < kAspects; ++i) {
+            QCOMPARE(f.hit(f.aspects[i].x, f.aspects[i].y), kAspectOrder[i]);
+            QCOMPARE(rowIndex(kAspectOrder[i]), i);
+        }
+        const float between = (last.x + last.width / 2.0f + f.colours[0].x - f.colours[0].width / 2.0f) / 2.0f;
+        QCOMPARE(f.hit(between, last.y), FrameControl::None); // the gap is no button
+
+        SpatialLayout layout;
+        layout.sync({{1, "mpv", 3840, 1608}}, headAt());
+        QVERIFY(!layout.windows().at(1).vibrant); // a film's own colours first
+        QVERIFY(layout.setVibrant(1, true));
+        QVERIFY(layout.takeDirty());
+        QVERIFY(!layout.setVibrant(9, true)); // no such window
+        layout.sync({}, headAt()); // the film ends
+        layout.sync({{2, "mpv", 3840, 2160}}, headAt()); // the next one
+        QVERIFY(layout.windows().at(2).vibrant);
+        SpatialLayout restarted;
+        restarted.load(layout.save());
+        restarted.sync({{5, "mpv", 1920, 1080}, {6, "firefox", 1920, 1080}}, headAt());
+        QVERIFY(restarted.windows().at(5).vibrant);
+        QVERIFY(!restarted.windows().at(6).vibrant); // its app's alone
+        QVERIFY(restarted.setVibrant(5, false));
+        restarted.sync({}, headAt());
+        restarted.sync({{8, "mpv", 1920, 1080}}, headAt());
+        QVERIFY(!restarted.windows().at(8).vibrant); // back to its own colours, remembered too
+    }
+
     //! Switching shapes back and forth never shrinks the screen (Original, 16:9, the others, Original again once left
     //! it small): every shape fits the same 16:9 frame around the screen, as a real screen's
     //! masking, so Original is as large again at the end.
@@ -1494,24 +1911,79 @@ private Q_SLOTS:
         QCOMPARE(huge.windows().at(3).scale, scale);
     }
 
+    //! A 3D room's floor or water: windows, their controls included, stay above it (one pushed down and away
+    //! stops there; one already under it comes up and nearer, looking the same); without a floor, nothing changes.
+    void windowsStayAboveTheFloor()
+    {
+        const float floor = -1.2f;
+        SpatialLayout layout;
+        layout.sync({{1, "mpv", 1920, 1080}}, headAt());
+        layout.setRoomFloor(floor);
+        // Pushed far while aimed low (the window's middle stays within 45 degrees below the eyes, so far away it
+        // would sink under the floor).
+        const Pose controller{Quat::fromPitch(-0.7f), {0, -0.1f, 0}};
+        QVERIFY(layout.beginGrab(1, controller, 1.6f));
+        for (int i = 0; i < 300; ++i) {
+            layout.updateGrab(controller, headAt(), 1.0f, 0.0f, 0.02f);
+        }
+        layout.endGrab();
+        const SpatialWindow &pushed = layout.windows().at(1);
+        QVERIFY2(layout.lowestPoint(pushed) >= floor + SpatialLayout::kFloorMargin - 0.01f, qPrintable(QString::number(layout.lowestPoint(pushed))));
+        QVERIFY(layout.fitsInRoom(pushed));
+        // Already under it (placed in a room without one): up and nearer, its apparent size kept.
+        SpatialLayout under;
+        under.sync({{2, "konsole", 1000, 600}}, headAt());
+        SpatialWindow &w = const_cast<SpatialWindow &>(under.windows().at(2));
+        w.pose.position = {0.0f, -3.0f, -4.0f};
+        const float angle = w.scale / w.pose.position.length();
+        QVERIFY(under.lowestPoint(w) < floor);
+        under.setRoomFloor(floor);
+        under.keepWindowsInRoom();
+        const SpatialWindow &after = under.windows().at(2);
+        QVERIFY(under.lowestPoint(after) >= floor + SpatialLayout::kFloorMargin - 0.01f);
+        QVERIFY(near(after.scale / after.pose.position.length(), angle, 1e-3f));
+        // No floor: left as it is.
+        SpatialLayout none;
+        none.sync({{3, "konsole", 1000, 600}}, headAt());
+        SpatialWindow &n = const_cast<SpatialWindow &>(none.windows().at(3));
+        n.pose.position = {0.0f, -3.0f, -4.0f};
+        none.setRoomFloor(std::nullopt);
+        none.keepWindowsInRoom();
+        QVERIFY(near(none.windows().at(3).pose.position.y, -3.0f));
+    }
+
     void frameControlsAroundTheWindow()
     {
         // A 1.0 x 0.6 m window at 1.6 m (unit 1), corners 0.022 m.
+        {
+            const FrameLayout f = FrameLayout::compute(1.0f, 0.6f, 0.022f, 1.6f);
+            QVERIFY(near(f.unit, 1.0f));
+            // On the window: content, not a control.
+            QCOMPARE(f.hit(0.0f, 0.0f), FrameControl::None);
+            QCOMPARE(f.hit(0.49f, -0.29f), FrameControl::None);
+        }
+        // The menu pill left of the window, its buttons top to bottom (3D only once it is set up).
+        QVERIFY(!menuHas3d);
+        QCOMPARE(menuButtons(), kMenuButtons - 1);
+        const FrameLayout without3d = FrameLayout::compute(1.0f, 0.6f, 0.022f, 1.6f);
+        QCOMPARE(without3d.hit(without3d.buttons[4].x, without3d.buttons[4].y), FrameControl::Cinema);
+        QCOMPARE(without3d.hit(without3d.buttons[5].x, without3d.buttons[5].y), FrameControl::Minimize);
+        QCOMPARE(without3d.hit(without3d.buttons[6].x, without3d.buttons[6].y), FrameControl::Close);
+        QCOMPARE(menuControl(7), FrameControl::None);
+        menuHas3d = true;
         const FrameLayout f = FrameLayout::compute(1.0f, 0.6f, 0.022f, 1.6f);
-        QVERIFY(near(f.unit, 1.0f));
-        // On the window: content, not a control.
-        QCOMPARE(f.hit(0.0f, 0.0f), FrameControl::None);
-        QCOMPARE(f.hit(0.49f, -0.29f), FrameControl::None);
-        // The menu pill left of the window: five buttons top to bottom.
+        menuHas3d = false;
+        QVERIFY(f.menu.height > without3d.menu.height);
         QVERIFY(f.menu.x < -0.5f);
         QCOMPARE(f.hit(f.buttons[0].x, f.buttons[0].y), FrameControl::Follow);
         QCOMPARE(f.hit(f.buttons[1].x, f.buttons[1].y), FrameControl::Main);
         QCOMPARE(f.hit(f.buttons[2].x, f.buttons[2].y), FrameControl::Pin);
         QCOMPARE(f.hit(f.buttons[3].x, f.buttons[3].y), FrameControl::Size);
         QCOMPARE(f.hit(f.buttons[4].x, f.buttons[4].y), FrameControl::Cinema);
-        QCOMPARE(f.hit(f.buttons[5].x, f.buttons[5].y), FrameControl::Minimize);
-        QCOMPARE(f.hit(f.buttons[6].x, f.buttons[6].y), FrameControl::Close);
-        QVERIFY(f.buttons[0].y > f.buttons[6].y);
+        QCOMPARE(f.hit(f.buttons[5].x, f.buttons[5].y), FrameControl::Stereo);
+        QCOMPARE(f.hit(f.buttons[6].x, f.buttons[6].y), FrameControl::Minimize);
+        QCOMPARE(f.hit(f.buttons[7].x, f.buttons[7].y), FrameControl::Close);
+        QVERIFY(f.buttons[0].y > f.buttons[7].y);
         // Tilt on the right edge, grab underneath, scale at the bottom-right corner.
         QCOMPARE(f.hit(0.53f, 0.0f), FrameControl::Tilt);
         // The reset dot just above the tilt bar.
@@ -1870,6 +2342,13 @@ private Q_SLOTS:
         QCOMPARE(S::nextLevel(0, S::wantedLevel(1000.0f, 1.545f / 0.89f, 1545.0f)), 1);
         QCOMPARE(S::shownSize(1000, 0), 1000);
         QCOMPARE(S::shownSize(1000, 1), 891);
+        // A surface too small to be made smaller (a browser's 1x1 one, a line two pixels high) keeps its own pixels,
+        // whatever its distance; a window's does not.
+        QCOMPARE(S::nextLevel(0, 2.3f, 1, 1), 0);
+        QCOMPARE(S::nextLevel(0, 2.3f, 1920, 2), 0);
+        QCOMPARE(S::nextLevel(2, 2.3f, 1, 1), 0);
+        QCOMPARE(S::nextLevel(0, 2.3f, 1920, 1080), 2);
+        QCOMPARE(S::nextLevel(0, float(S::kUpLevel), 1, 1), S::kUpLevel);
     }
 
     void nearWindowsGetASharperBiggerCopy()

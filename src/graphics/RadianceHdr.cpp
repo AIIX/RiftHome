@@ -148,16 +148,21 @@ float exposureFor(const HdrImage &image, float key)
     return float(std::clamp(key / average, 1e-3, 1e3));
 }
 
-QByteArray toHalfRgba(const HdrImage &image, float scale, int maxWidth, int &width, int &height, float highlightLimit)
+float highlightShoulder(float v, float limit)
 {
     // Above the knee, v -> knee + (v - knee) / (1 + (v - knee) / (limit - knee)): smooth, never above the limit.
     constexpr float knee = 4.0f;
+    if (limit <= knee || v <= knee) {
+        return std::min(v, 65000.0f);
+    }
+    const float over = v - knee;
+    return knee + over / (1.0f + over / (limit - knee));
+}
+
+QByteArray toHalfRgba(const HdrImage &image, float scale, int maxWidth, int &width, int &height, float highlightLimit)
+{
     const auto shoulder = [highlightLimit](float v) {
-        if (highlightLimit <= knee || v <= knee) {
-            return std::min(v, 65000.0f);
-        }
-        const float over = v - knee;
-        return knee + over / (1.0f + over / (highlightLimit - knee));
+        return highlightShoulder(v, highlightLimit);
     };
     int factor = 1;
     while (image.width / factor > maxWidth && image.height / factor > 1) {

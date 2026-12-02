@@ -13,7 +13,10 @@ point, click, grab and move them with the Touch controllers.
 - Ordinary Linux apps as windows in the room, moved, scaled, resized, tilted, curved, pinned or set to follow you.
 - A Home launcher with search, a card for every running app, and a dock with the keyboard, notifications,
   screenshots, volume and the time.
-- HDR video in Firefox and mpv, and cinema mode with the room dimmed.
+- HDR video in Firefox and mpv, and cinema mode with the room dimmed: a 4K screen, a film in its own shape and in
+  its own or vibrant colours.
+- 3D films (side by side or top and bottom) played in 3D.
+- 2D video converted to 3D (experimental), using a depth model you download.
 - Rooms around you: Rift Home's own, your own 360-degree panoramas and photos, or your desktop's wallpapers.
 - A virtual keyboard that opens by itself when you click a text field, and notifications from your apps.
 - Switching between Rift Home and other VR apps on RiftLinux's runtime.

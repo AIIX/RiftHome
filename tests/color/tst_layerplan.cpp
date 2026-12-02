@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 // SPDX-License-Identifier: Apache-2.0
 #include "color/ColorDescription.hpp"
+#include "graphics/PixelFormat.hpp"
 
 #include <QTest>
+
+#include <drm_fourcc.h>
 
 #include <cmath>
 
@@ -245,6 +248,22 @@ private Q_SLOTS:
     void unknownPixelsHaveNoPath()
     {
         QCOMPARE(planLayer({}, PixelKind::Unknown).path, LayerPath::Unsupported);
+    }
+
+    void videoPlanesAreShown()
+    {
+        // Firefox's video from its hardware decoder: SDR as NV12 (8-bit, BT.1886 as YouTube tags it), HDR as P010.
+        SurfaceColorDescription sdr;
+        sdr.tagged = true;
+        sdr.transferNamed = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886;
+        sdr.primariesNamed = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB;
+        QCOMPARE(RiftHome::Graphics::pixelKind(DRM_FORMAT_NV12), PixelKind::Unorm8);
+        const LayerPlan nv12 = planLayer(sdr, RiftHome::Graphics::pixelKind(DRM_FORMAT_NV12));
+        QCOMPARE(nv12.path, LayerPath::ReencodeSrgb);
+        QCOMPARE(nv12.hdr.transfer, LayerTransfer::Sdr);
+        // Untagged (before its description comes) it is still shown.
+        QVERIFY(planLayer({}, RiftHome::Graphics::pixelKind(DRM_FORMAT_NV12)).path != LayerPath::Unsupported);
+        QCOMPARE(RiftHome::Graphics::pixelKind(DRM_FORMAT_P010), PixelKind::Unorm10);
     }
 };
 
