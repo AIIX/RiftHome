@@ -10,6 +10,7 @@ Rectangle {
     width: 84
     height: 48
     radius: height / 2
+    opacity: enabled ? 1.0 : 0.4 // (not available now: greyed out)
     color: checked ? app.accent : (app.dark ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.14))
     Behavior on color { ColorAnimation { duration: 120 } }
     Rectangle {

@@ -20,7 +20,7 @@ Everyone in the project's spaces follows the [Code of Conduct](CODE_OF_CONDUCT.m
 
 ## Reporting a problem
 
-A report we can act on has these parts:
+A good report has these parts:
 
 1. What you did, step by step: which app, what you did in it, when the problem appeared.
 2. What you expected, and what happened instead.
@@ -106,7 +106,7 @@ Without a display, run the tests with `QT_QPA_PLATFORM=offscreen`.
 Say in the pull request how you tested, and on which hardware. A change to windows, controllers, apps or colour
 needs a run in the headset: say which apps you tried and what you saw. Include the version of RiftLinux you used.
 
-## What we do not take
+## What is not accepted
 
 - Other headsets. Rift Home supports the Rift CV1 only, on RiftLinux's runtime.
 - A required setup step. Installing the package must be enough.

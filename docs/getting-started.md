@@ -11,15 +11,17 @@ This page takes you from an installed RiftLinux to your first minutes in Rift Ho
 
 - **An Oculus Rift CV1** with its Touch controllers and sensors, set up and working with RiftLinux. If you have not
   done that yet, follow [RiftLinux's getting started](https://github.com/AIIX/RiftLinux) first.
-- **RiftLinux 0.1.5 or later.** Rift Home uses the runtime's HDR layers, frosted glass, app switching and its
-  start-up. Older versions lack them.
-- **A graphics card with a Vulkan driver.** The tested setup is an NVIDIA card with driver 615. AMD and Intel
-  graphics are untested.
+- **RiftLinux 0.1.8 or newer.** Rift Home uses the runtime's HDR layers, frosted glass, app switching and its
+  start-up, and RiftLinux 0.1.8 starts Rift Home when you put the headset on.
+- **An NVIDIA graphics card** with driver 615 or newer.
 - **Linux on a 64-bit computer.** There are packages for Arch (CachyOS, EndeavourOS, Manjaro), Fedora 44 and later
   and Ubuntu 26.10. Other distributions build from source (wlroots 0.20, Qt 6.11 or later and wayland-protocols 1.49
   are needed): see the [README](../README.md).
-- **Wayland.** Rift Home is its own Wayland session, or it runs on top of your desktop. It does not run as an X11
-  session.
+- **Wayland.** Rift Home is its own Wayland session, or it runs on top of your desktop.
+- **For 2D video in 3D (optional):** TensorRT 11 (NVIDIA), ONNX Runtime 1.17 or newer with graphics card support
+  (NVIDIA or AMD), or OpenVINO 2023.1 or newer (Intel Arc), and a depth model you download in Settings. A second
+  dedicated graphics card can run it and leave the headset's card to the picture.
+- **For game mode:** access to `/dev/uinput`, which Steam's udev rules give to the user at the computer.
 
 ## Install
 
@@ -49,7 +51,7 @@ entry to the desktop's app menu.
 
 ## Start Rift Home
 
-There are two ways. Pick one.
+Start it from the login screen or from the desktop. Once it has run, it can also start when you put the headset on.
 
 **From the login screen.** Log out, choose the "Rift Home" session (most login screens have a session menu in a
 corner) and log in. Rift Home is then your whole session, with no desktop underneath. Your monitor shows a small status
@@ -59,6 +61,9 @@ return to the login screen.
 **From the desktop.** Start "Rift Home" from the desktop's app menu. Rift Home runs on top of your desktop and
 leaves it as it is. The desktop must be awake and unlocked when you start it. When you leave Rift Home you return to
 the desktop.
+
+**When you put the headset on.** Turn on Settings, Power, Headset, "Start Rift Home when you put on the headset". From then on, putting the headset on starts Rift Home the way you started it that time, in place of
+SteamVR.
 
 Either way, put the headset on once you see the status "Starting" or "Running" on the monitor or a notification that
 Rift Home is starting. Only one VR program can have the headset at a time. If SteamVR or another VR session is
@@ -96,6 +101,6 @@ by themselves too (Settings, Power, "Reopen my apps").
 
 ## Next
 
-- [Using Rift Home](using-rift-home.md) for everything you can do with windows, Home and the dock.
-- [Controllers](controllers.md) for the buttons.
+- [Using Rift Home](using-rift-home.md) for windows, Home, the dock, cinema mode, 3D films and games.
+- [Controllers](controllers.md) for the buttons and the gamepad in game mode.
 - [Settings](settings.md) for the options.

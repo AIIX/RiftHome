@@ -50,7 +50,7 @@ IMAGE=rifthome-pkg-arch
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 	cp "$SRC/packaging/arch/PKGBUILD" "$STAGE/PKGBUILD"
 	docker run --name "$IMAGE-make" -v "$STAGE:/in:ro" archlinux:latest bash -c \
-		'. /in/PKGBUILD && pacman -Syu --noconfirm --needed base-devel "${makedepends[@]}" ${depends[@]/riftlinux/} >/dev/null &&
+		'. /in/PKGBUILD && pacman -Syu --noconfirm --needed base-devel "${makedepends[@]}" $(for d in "${depends[@]}"; do case "$d" in riftlinux*) ;; *) echo "$d" ;; esac; done) >/dev/null &&
 		 useradd -m builder' >/dev/null
 	docker commit "$IMAGE-make" "$IMAGE" >/dev/null
 	docker rm "$IMAGE-make" >/dev/null
@@ -67,15 +67,14 @@ docker run --rm -v "$A:/build" "$IMAGE" sh -c \
 PKG="$A/rift-home-$VER-1-x86_64.pkg.tar.zst"
 [ -f "$PKG" ] || { tail -n 30 "$A/makepkg.log" >&2; exit 1; }
 cp "$PKG" "$DEST/"
-# The release's recipe: the public source address, with this tarball's checksum (GitHub's tag archive is the same
-# tree; its own checksum may differ, so packagers building from it check it themselves).
+# The release's recipe: the release's own tarball (uploaded with it), with this tarball's checksum.
 sed -e "s|^sha256sums=.*|sha256sums=('$SUM')|" "$SRC/packaging/arch/PKGBUILD" >"$DEST/PKGBUILD"
 echo "  $DEST/$(basename "$PKG")"
 
 echo "== Install test in a clean Arch container"
 docker run --rm -v "$DEST:/pkg:ro" archlinux:latest bash -c \
 	'pacman -Syu --noconfirm >/dev/null &&
-	 pacman -U --noconfirm --assume-installed riftlinux "/pkg/'"$(basename "$PKG")"'" >/dev/null &&
+	 pacman -U --noconfirm --assume-installed riftlinux=0.1.8 "/pkg/'"$(basename "$PKG")"'" >/dev/null &&
 	 QT_QPA_PLATFORM=offscreen rift-home --help >/dev/null && QT_QPA_PLATFORM=offscreen rift-home-settings --help >/dev/null &&
 	 for f in /usr/bin/rift-home-start /usr/bin/rift-home-session /usr/bin/rift-home-console /usr/bin/rift-home-run \
 	          /usr/share/wayland-sessions/rift-home.desktop /usr/share/applications/org.rifthome.RiftHome.desktop \
@@ -102,7 +101,7 @@ cp "$SRC/packaging/fedora/rift-home.spec" "$F/SPECS/"
 # where rpmbuild is, and stays out of the release.
 docker run --rm -v "$F:/rpm" "$IMAGE" sh -c \
 	'rpmbuild -bb --define "_topdir /rpm" /rpm/SPECS/rift-home.spec >/rpm/rpmbuild.log 2>&1; echo "rpmbuild exit $?";
-	 printf "Name: riftlinux\nVersion: 0.1.5\nRelease: 1\nSummary: Stand-in for the install test\nLicense: BSL-1.0\nBuildArch: noarch\n%%description\nStand-in.\n%%files\n" >/rpm/stub.spec
+	 printf "Name: riftlinux\nVersion: 0.1.8\nRelease: 1\nSummary: Stand-in for the install test\nLicense: BSL-1.0\nBuildArch: noarch\n%%description\nStand-in.\n%%files\n" >/rpm/stub.spec
 	 rpmbuild -bb --define "_topdir /rpm" /rpm/stub.spec >/rpm/stub.log 2>&1 || echo "stand-in package failed";
 	 chown -R '"$(id -u):$(id -g)"' /rpm' | tail -2
 RPM="rift-home-$VER-1.fc44.x86_64.rpm"
@@ -146,7 +145,7 @@ cp "$SRC/packaging/ubuntu/build-deb.sh" "$U/"
 docker run --rm -v "$U:/build" "$IMAGE" sh -c \
 	'sh /build/build-deb.sh /build/'"$TARBALL"' /build/out >/build/build-deb.log 2>&1; echo "build-deb exit $?";
 	 mkdir -p /build/stub/DEBIAN &&
-	 printf "Package: riftlinux\nVersion: 0.1.5\nArchitecture: all\nMaintainer: Aditya Mehra <aix.m@outlook.com>\nDescription: stand-in for the install test\n" >/build/stub/DEBIAN/control &&
+	 printf "Package: riftlinux\nVersion: 0.1.8\nArchitecture: all\nMaintainer: Aditya Mehra <aix.m@outlook.com>\nDescription: stand-in for the install test\n" >/build/stub/DEBIAN/control &&
 	 dpkg-deb --build /build/stub /build/out/riftlinux-stub.deb >/dev/null;
 	 chown -R '"$(id -u):$(id -g)"' /build' | tail -2
 DEB="rift-home_${VER}-1_amd64.deb"

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xr/LayerBridge.hpp"
 
+#include <algorithm>
+
 #include <unistd.h>
 #include <utility>
 
@@ -57,8 +59,29 @@ void LayerBridge::publishScene(std::vector<WindowPlacement> windows)
     m_windows = std::move(windows);
 }
 
+void LayerBridge::markShmConsumed(uint64_t surfaceId, uint64_t serial)
+{
+    std::lock_guard lock(m_shmMutex);
+    uint64_t &consumed = m_shmConsumed[surfaceId];
+    consumed = std::max(consumed, serial);
+}
+
+uint64_t LayerBridge::shmConsumed(uint64_t surfaceId) const
+{
+    std::lock_guard lock(m_shmMutex);
+    const auto it = m_shmConsumed.find(surfaceId);
+    return it == m_shmConsumed.end() ? 0 : it->second;
+}
+
+void LayerBridge::resetShmConsumed(uint64_t surfaceId)
+{
+    std::lock_guard lock(m_shmMutex);
+    m_shmConsumed.erase(surfaceId);
+}
+
 void LayerBridge::surfaceDestroyed(uint64_t surfaceId)
 {
+    resetShmConsumed(surfaceId);
     std::unique_ptr<BufferHandoff> dropped;
     {
         std::lock_guard lock(m_mutex);

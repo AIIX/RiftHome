@@ -10,11 +10,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QLoggingCategory>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QTimer>
 
@@ -335,19 +337,94 @@ void AppLauncher::prepareVrApps()
             m_sharedRuntimeJson = dir + QStringLiteral("/openxr_riftlinux.json");
         }
     }
+    qCInfo(lcApp).noquote() << QStringLiteral("VR apps: RiftLinux's runtime %1")
+                                   .arg(m_sharedRuntimeJson.isEmpty() ? QStringLiteral("as given (Steam's container cannot reach it)")
+                                                                      : QStringLiteral("also inside Steam's container (%1)").arg(m_sharedRuntimeJson));
     // VR games through Proton: its VR start goes through OpenVR (SteamVR's interface) before its OpenXR bridge works,
     // even for OpenXR-only games; xrizer answers it on RiftLinux's runtime, for the apps started here only (SteamVR's
-    // own setting stays). RIFT_HOME_XRIZER: another folder, or "0" for none.
+    // own setting stays). Found as RiftLinux finds it ("riftlinux-setup xrizer path": RIFTLINUX_XRIZER_DIR, the user's
+    // "riftlinux-setup xrizer <folder>", VR_OVERRIDE, OpenVR's paths file, then the folders packages use); before it
+    // RIFT_HOME_XRIZER (another folder, or "0" for none); /opt/xrizer when riftlinux-setup cannot say (older than 0.1.8).
+    // Asked apart, without Steam's LD_PRELOAD (riftlinux-setup is a Python program): what starts before the answer goes
+    // without xrizer.
     const QString chosen = qEnvironmentVariable("RIFT_HOME_XRIZER");
-    const QString xrizer = chosen.isEmpty() ? QStringLiteral("/opt/xrizer") : chosen;
-    if (chosen != QLatin1String("0") && QFileInfo::exists(xrizer + QStringLiteral("/bin/linux64/vrclient.so"))) {
-        m_xrizer = xrizer;
+    const auto found = [this, dir](const QString &folder, const QString &how) {
+        if (!useXrizer(folder, dir)) {
+            qCInfo(lcApp).noquote() << "VR apps: no xrizer (" + how + "): Proton VR games need SteamVR";
+            return;
+        }
+        qCInfo(lcApp).noquote() << QStringLiteral("VR apps: Proton VR games through xrizer (%1, %2), not SteamVR").arg(m_xrizer, how);
+    };
+    if (chosen == QLatin1String("0")) {
+        found(QString(), QStringLiteral("RIFT_HOME_XRIZER=0"));
+        return;
     }
-    qCInfo(lcApp).noquote() << QStringLiteral("VR apps: RiftLinux's runtime %1; %2")
-                                   .arg(m_sharedRuntimeJson.isEmpty() ? QStringLiteral("as given (Steam's container cannot reach it)")
-                                                                      : QStringLiteral("also inside Steam's container (%1)").arg(m_sharedRuntimeJson),
-                                        m_xrizer.isEmpty() ? QStringLiteral("no xrizer: Proton VR games need SteamVR")
-                                                           : QStringLiteral("Proton VR games through xrizer (%1), not SteamVR").arg(m_xrizer));
+    if (!chosen.isEmpty()) {
+        found(chosen, QStringLiteral("RIFT_HOME_XRIZER"));
+        return;
+    }
+    auto *ask = new QProcess(this);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("LD_PRELOAD"));
+    ask->setProcessEnvironment(env);
+    ask->setProgram(QStringLiteral("riftlinux-setup"));
+    ask->setArguments({QStringLiteral("xrizer"), QStringLiteral("path")});
+    const auto answered = std::make_shared<bool>(false);
+    const auto fallBack = [found, answered] {
+        if (!*answered) {
+            *answered = true;
+            found(QStringLiteral("/opt/xrizer"), QStringLiteral("riftlinux-setup did not name one"));
+        }
+    };
+    connect(ask, &QProcess::finished, this, [ask, found, fallBack, answered](int code, QProcess::ExitStatus status) {
+        const QString folder = status == QProcess::NormalExit && code == 0 ? QString::fromUtf8(ask->readAllStandardOutput()).trimmed() : QString();
+        if (!folder.isEmpty() && !*answered) {
+            *answered = true;
+            found(folder, QStringLiteral("as RiftLinux finds it"));
+        }
+        fallBack();
+        ask->deleteLater();
+    });
+    connect(ask, &QProcess::errorOccurred, this, [ask, fallBack](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) { // no riftlinux-setup
+            fallBack();
+            ask->deleteLater();
+        }
+    });
+    QTimer::singleShot(10000, ask, [ask] {
+        ask->kill(); // a riftlinux-setup that never answers: finished, then /opt/xrizer
+    });
+    ask->start();
+}
+
+QString AppLauncher::xrizerSeenAs(const QString &folder)
+{
+    // Steam's container (Steam Linux Runtime, where Proton runs) has a /usr of its own and sees the host's under
+    // /run/host; any other folder is shared into it as it is (PRESSURE_VESSEL_FILESYSTEMS_RO).
+    return folder.startsWith(QLatin1String("/usr/")) ? QStringLiteral("/run/host") + folder : folder;
+}
+
+bool AppLauncher::useXrizer(const QString &folder, const QString &dir)
+{
+    if (folder.isEmpty() || !QFileInfo::exists(folder + QStringLiteral("/bin/linux64/vrclient.so"))) {
+        return false;
+    }
+    const QString real = QFileInfo(folder).canonicalFilePath();
+    // OpenVR finds its runtime in this file (VR_PATHREG_OVERRIDE): xrizer, as the game sees it, for the apps started here.
+    QSaveFile paths(dir + QStringLiteral("/xrizer.vrpath"));
+    if (!QDir().mkpath(dir) || !paths.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    paths.write(QJsonDocument(QJsonObject{{QStringLiteral("jsonid"), QStringLiteral("vrpathreg")},
+                                          {QStringLiteral("runtime"), QJsonArray{xrizerSeenAs(real)}},
+                                          {QStringLiteral("version"), 1}})
+                    .toJson());
+    if (!paths.commit()) {
+        return false;
+    }
+    m_xrizer = real;
+    m_xrizerPaths = dir + QStringLiteral("/xrizer.vrpath");
+    return true;
 }
 
 AppLauncher::~AppLauncher()
@@ -399,12 +476,14 @@ QProcessEnvironment AppLauncher::environment() const
             env.insert(QStringLiteral("XR_RUNTIME_JSON"), m_sharedRuntimeJson);
         }
         if (!m_xrizer.isEmpty()) {
-            env.insert(QStringLiteral("VR_PATHREG_OVERRIDE"), m_xrizer + QStringLiteral("/openvrpaths.vrpath"));
-            QStringList readOnly = env.value(QStringLiteral("PRESSURE_VESSEL_FILESYSTEMS_RO")).split(QLatin1Char(':'), Qt::SkipEmptyParts);
-            if (!readOnly.contains(m_xrizer)) {
-                readOnly << m_xrizer;
+            env.insert(QStringLiteral("VR_PATHREG_OVERRIDE"), m_xrizerPaths);
+            if (xrizerSeenAs(m_xrizer) == m_xrizer) { // a folder outside /usr: shared into the container
+                QStringList readOnly = env.value(QStringLiteral("PRESSURE_VESSEL_FILESYSTEMS_RO")).split(QLatin1Char(':'), Qt::SkipEmptyParts);
+                if (!readOnly.contains(m_xrizer)) {
+                    readOnly << m_xrizer;
+                }
+                env.insert(QStringLiteral("PRESSURE_VESSEL_FILESYSTEMS_RO"), readOnly.join(QLatin1Char(':')));
             }
-            env.insert(QStringLiteral("PRESSURE_VESSEL_FILESYSTEMS_RO"), readOnly.join(QLatin1Char(':')));
         }
     }
     if (!m_options.isolatedXdgDir.isEmpty() && !m_ownData) {
@@ -535,8 +614,19 @@ void AppLauncher::launch(const QString &command, std::function<void(qint64)> onS
             setrlimit(RLIMIT_NOFILE, &g_appFileLimit);
         }
     });
+    // Started by vfork, not fork: a fork first copies the whole compositor's memory map (its GPU mappings too), and every
+    // thread waits on it: the headset's frame came 45 ms late when Settings was started from the dock. The modifier above
+    // only makes system calls, as vfork allows. RIFT_HOME_LAUNCH_FORK=1 (desk checks): fork, as before.
+    static const bool forkLaunch = qEnvironmentVariableIntValue("RIFT_HOME_LAUNCH_FORK") == 1;
+    if (!forkLaunch) {
+        // Qt's vfork start puts Rift Home's signal mask back after the modifier above (Qt 6.12): ResetSignalHandlers
+        // clears it, and every handler to its default. Without it programs had SIGTERM and SIGINT blocked: they ignored
+        // Leave (killed after the five seconds' grace) and a terminal's Ctrl+C.
+        process->setUnixProcessParameters(QProcess::UnixProcessFlag::UseVFork | QProcess::UnixProcessFlag::ResetSignalHandlers);
+    }
     connect(process, &QProcess::started, this, [this, process, program, log, onStarted, mpvSocket] {
-        qCInfo(lcApp).noquote() << "started" << program << "pid" << process->processId() << "log" << log;
+        qCInfo(lcApp).noquote() << "started" << program << "pid" << process->processId() << "log" << log << "| start took"
+                                << QString::number(process->property("riftStartMs").toDouble(), 'f', 1) << "ms" << (forkLaunch ? "(fork)" : "(vfork)");
         if (!mpvSocket.isEmpty() && m_mpvWatcher) {
             m_mpvWatcher->watch(mpvSocket);
         }
@@ -568,7 +658,10 @@ void AppLauncher::launch(const QString &command, std::function<void(qint64)> onS
     });
     process->setProperty("riftTag", tag);
     m_processes << process;
+    QElapsedTimer startTimer;
+    startTimer.start();
     process->start();
+    process->setProperty("riftStartMs", double(startTimer.nsecsElapsed()) / 1e6);
 }
 
 void AppLauncher::shutdown(int graceMs, std::function<void()> done)

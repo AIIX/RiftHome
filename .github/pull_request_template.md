@@ -37,4 +37,4 @@ you tried and what you saw.
 - [ ] Every commit is signed off (`git commit -s`).
 - [ ] New and changed files have SPDX headers; `reuse lint` passes.
 - [ ] Commit messages: one summary line with the area first, then a body that explains why.
-- [ ] It does one thing, for the Rift CV1, and is not in CONTRIBUTING.md's "What we do not take".
+- [ ] It does one thing, for the Rift CV1, and is not in CONTRIBUTING.md's "What is not accepted".

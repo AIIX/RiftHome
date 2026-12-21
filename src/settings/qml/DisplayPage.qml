@@ -501,6 +501,7 @@ SettingsPage {
         SettingRow {
             label: "2D video in 3D"
             detail: video3dSetup.summary
+            detailColor: video3dSetup.ready ? app.subtext : (app.dark ? "#ffcc4d" : "#7a4f00") // amber until it is set up
             separator: false
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter

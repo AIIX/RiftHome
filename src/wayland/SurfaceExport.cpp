@@ -13,6 +13,7 @@
 #include <drm_fourcc.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
@@ -33,6 +34,23 @@ int exportImplicitFence(int dmabufFd)
         return -1;
     }
     return request.fd;
+}
+
+//! A shared-memory format's bytes per pixel, where only part of a picture can be sent; 0: all of it always.
+int partBytesPerPixel(uint32_t format)
+{
+    if (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) {
+        return 0; // planes
+    }
+    switch (Graphics::pixelKind(format)) {
+    case Color::PixelKind::Unorm8:
+    case Color::PixelKind::Unorm10:
+        return 4;
+    case Color::PixelKind::Float16:
+        return 8;
+    default:
+        return 0;
+    }
 }
 
 } // namespace
@@ -76,11 +94,11 @@ void SurfaceExport::onCommit()
         tellScale();
     }
     if (m_surface->current.committed & WLR_SURFACE_STATE_BUFFER) {
-        publishCurrent();
+        publish(false);
     }
 }
 
-void SurfaceExport::publishCurrent()
+void SurfaceExport::publish(bool all)
 {
     Xr::LayerBridge *bridge = m_server.layerBridge();
     wlr_buffer *buffer = m_surface->current.buffer;
@@ -97,6 +115,19 @@ void SurfaceExport::publishCurrent()
     }
 
     auto handoff = std::make_unique<Xr::BufferHandoff>();
+    // A shared-memory picture's part to send (buffer pixels; empty: all of it): what changed since the picture the XR
+    // side last uploaded. RIFT_HOME_SHM_FULL=1: always all of it.
+    static const bool shmFull = qEnvironmentVariableIntValue("RIFT_HOME_SHM_FULL") == 1;
+    const auto shmPart = [&](uint32_t format, int width, int height, int bytes) -> QRect {
+        const pixman_box32_t *extents = pixman_region32_extents(&m_surface->buffer_damage);
+        const QRect damage = all ? QRect(0, 0, width, height)
+                                 : QRect(extents->x1, extents->y1, extents->x2 - extents->x1, extents->y2 - extents->y1);
+        handoff->shmSerial = m_shmDamage.commit(damage, QSize(width, height), format);
+        if (shmFull || bytes == 0) {
+            return QRect();
+        }
+        return m_shmDamage.toSend(bridge->shmConsumed(m_id));
+    };
     wlr_dmabuf_attributes dmabuf{};
     if (!buffer) {
         // A shared-memory update wlroots already copied into the surface's texture (the client has its buffer back).
@@ -105,16 +136,23 @@ void SurfaceExport::publishCurrent()
             return;
         }
         // In the client's own format where the renderer can read it (float for HDR), else 8-bit.
-        const uint32_t formats[2] = {m_shmFormat ? m_shmFormat : DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB8888};
+        const uint32_t clientFormat = m_shmFormat ? m_shmFormat : DRM_FORMAT_ARGB8888;
+        const uint32_t formats[2] = {m_readback8Bit ? DRM_FORMAT_ARGB8888 : clientFormat, DRM_FORMAT_ARGB8888};
         bool read = false;
         for (uint32_t format : formats) {
             const int bytes = Graphics::pixelKind(format) == Color::PixelKind::Float16 ? 8 : 4;
-            const uint32_t stride = texture->width * bytes;
-            handoff->pixels = QByteArray(qsizetype(stride) * texture->height, Qt::Uninitialized);
-            wlr_texture_read_pixels_options options{};
-            options.data = handoff->pixels.data();
-            options.format = format;
-            options.stride = stride;
+            const QRect part = shmPart(format, int(texture->width), int(texture->height), bytes);
+            const QRect area = part.isEmpty() ? QRect(0, 0, int(texture->width), int(texture->height)) : part;
+            const uint32_t stride = uint32_t(area.width() * bytes);
+            handoff->pixels = QByteArray(qsizetype(stride) * area.height(), Qt::Uninitialized);
+            const wlr_texture_read_pixels_options options{
+                .data = handoff->pixels.data(),
+                .format = format,
+                .stride = stride,
+                .dst_x = 0,
+                .dst_y = 0,
+                .src_box = {area.x(), area.y(), area.width(), area.height()},
+            };
             if (wlr_texture_read_pixels(texture, &options)) {
                 handoff->kind = Xr::BufferHandoff::Kind::Shm;
                 // Same bytes as ARGB8888, but an opaque client's alpha byte means nothing: kept opaque.
@@ -123,9 +161,11 @@ void SurfaceExport::publishCurrent()
                 handoff->width = int(texture->width);
                 handoff->height = int(texture->height);
                 handoff->stride = int(stride);
+                handoff->shmDamage = part;
                 read = true;
                 break;
             }
+            m_readback8Bit = m_readback8Bit || format != DRM_FORMAT_ARGB8888;
             if (!m_readbackWarned) {
                 m_readbackWarned = true;
                 qCWarning(lcSurface).noquote() << "surface" << m_id << "updates cannot be read back as"
@@ -149,6 +189,7 @@ void SurfaceExport::publishCurrent()
         // Locked until the XR side has copied it: the client gets it back (and its release point) only then.
         handoff->releaseToken = m_server.lockForXr(buffer);
         handoff->bufferId = m_server.bufferId(buffer, &handoff->newBuffer);
+        m_shmDamage.forget(); // a shared-memory picture after this one: all of it (these commits' damage not kept)
     } else {
         void *data = nullptr;
         uint32_t format = 0;
@@ -161,8 +202,22 @@ void SurfaceExport::publishCurrent()
         m_shmFormat = format;
         handoff->width = buffer->width;
         handoff->height = buffer->height;
-        handoff->stride = int(stride);
-        handoff->pixels = QByteArray(static_cast<const char *>(data), qsizetype(stride) * buffer->height);
+        const int bytes = partBytesPerPixel(format);
+        const QRect part = shmPart(format, buffer->width, buffer->height, bytes);
+        if (part.isEmpty()) {
+            handoff->stride = int(stride);
+            handoff->pixels = QByteArray(static_cast<const char *>(data), qsizetype(stride) * buffer->height);
+        } else {
+            // Only the changed rows' changed part, packed.
+            const qsizetype rowBytes = qsizetype(part.width()) * bytes;
+            handoff->stride = int(rowBytes);
+            handoff->pixels = QByteArray(rowBytes * part.height(), Qt::Uninitialized);
+            const char *from = static_cast<const char *>(data) + qsizetype(part.y()) * qsizetype(stride) + qsizetype(part.x()) * bytes;
+            for (int row = 0; row < part.height(); ++row) {
+                std::memcpy(handoff->pixels.data() + row * rowBytes, from + qsizetype(row) * qsizetype(stride), size_t(rowBytes));
+            }
+            handoff->shmDamage = part;
+        }
         wlr_buffer_end_data_ptr_access(buffer);
     }
 

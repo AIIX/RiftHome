@@ -264,6 +264,8 @@ public:
      * view), so the apps stop drawing (a video's sound plays on) until it ends and they draw again.
      */
     void holdFrames(bool hold);
+    //! The process of the window @p windowId's app (0: no such mapped window, or not known).
+    qint64 windowPid(int windowId) const;
     wlr_xdg_toplevel_decoration_v1 *decorationFor(wlr_xdg_toplevel *toplevel) const
     {
         return m_decorations.value(toplevel);

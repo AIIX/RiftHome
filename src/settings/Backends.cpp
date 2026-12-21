@@ -6,6 +6,7 @@
 #include "settings/Parse.hpp"
 #include "xr/RoomPackage.hpp"
 
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
@@ -483,6 +484,61 @@ void Sound::setMuted(bool output, const QString &name, bool muted)
 }
 
 // --- Date and time ------------------------------------------------------------------------------------------------
+
+Autostart::Autostart(QObject *parent)
+    : QObject(parent)
+{
+    refresh();
+}
+
+void Autostart::refresh()
+{
+    run(QStringLiteral("riftlinux-setup"), {QStringLiteral("autostart"), QStringLiteral("target"), QStringLiteral("status")},
+        [this](int code, const QString &out, const QString &) {
+            const AutostartTarget target = code == 0 ? parseAutostartTarget(out) : AutostartTarget{};
+            m_loaded = true;
+            m_available = target.kind != AutostartTarget::Kind::Unknown; // (an older riftlinux-setup: exit 2, "invalid choice")
+            m_riftHome = target.kind == AutostartTarget::Kind::RiftHome || (target.kind == AutostartTarget::Kind::App && startsRiftHome(target.app));
+            m_otherApp = target.kind == AutostartTarget::Kind::App && !m_riftHome ? target.app : QString();
+            Q_EMIT changed();
+        });
+}
+
+void Autostart::setRiftHome(bool on)
+{
+    if (m_busy) {
+        return;
+    }
+    // How this Rift Home was started (rift-home-start says); else a source tree's script next to this Settings, else the
+    // installed starter.
+    QString command = qEnvironmentVariable("RIFT_HOME_START_COMMAND");
+    if (command.isEmpty()) {
+        const QDir tree(QCoreApplication::applicationDirPath() + QStringLiteral("/.."));
+        if (QFileInfo::exists(tree.filePath(QStringLiteral("scripts/rift-home-start.sh"))) && QFileInfo::exists(tree.filePath(QStringLiteral("CMakeLists.txt")))) {
+            command = QFileInfo(tree.filePath(QStringLiteral("scripts/rift-home-start.sh"))).canonicalFilePath();
+        }
+    }
+    m_busy = true;
+    m_message.clear();
+    Q_EMIT changed();
+    run(QStringLiteral("riftlinux-setup"), autostartArguments(on, command), [this](int code, const QString &, const QString &err) {
+        m_busy = false;
+        switch (code) {
+        case 0:
+            break;
+        case 1:
+            m_message = QStringLiteral("Saved, but the headset watch could not be switched now. It follows this setting after you next log in.");
+            break;
+        case 3:
+            m_message = QStringLiteral("RiftLinux cannot find Rift Home's starter (rift-home-start). Reinstall Rift Home, then try again.");
+            break;
+        default:
+            m_message = err.isEmpty() ? QStringLiteral("RiftLinux's setup did not take the change.") : err.section(QLatin1Char('\n'), -1);
+            break;
+        }
+        refresh();
+    });
+}
 
 void DateTime::refresh()
 {

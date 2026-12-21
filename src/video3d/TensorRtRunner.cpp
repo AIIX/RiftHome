@@ -40,6 +40,7 @@ struct Cuda {
     Result (*deviceGet)(Device *, int) = nullptr;
     Result (*deviceGetName)(char *, int, Device) = nullptr;
     Result (*primaryRetain)(Context *, Device) = nullptr;
+    Result (*primarySetFlags)(Device, unsigned) = nullptr; //!< (optional)
     Result (*primaryRelease)(Device) = nullptr;
     Result (*setCurrent)(Context) = nullptr;
     Result (*memAlloc)(Pointer *, size_t) = nullptr;
@@ -70,6 +71,7 @@ struct Cuda {
         get(deviceGet, "cuDeviceGet");
         get(deviceGetName, "cuDeviceGetName");
         get(primaryRetain, "cuDevicePrimaryCtxRetain");
+        primarySetFlags = reinterpret_cast<decltype(primarySetFlags)>(dlsym(library, "cuDevicePrimaryCtxSetFlags_v2"));
         get(primaryRelease, "cuDevicePrimaryCtxRelease_v2");
         get(setCurrent, "cuCtxSetCurrent");
         get(memAlloc, "cuMemAlloc_v2");
@@ -100,6 +102,10 @@ struct Cuda {
         return false;
     }
 };
+
+//! CU_CTX_SCHED_BLOCKING_SYNC: waiting for the card's work, the thread sleeps (CUDA's default spins a CPU core at full
+//! speed the whole time the model runs: the CPU busy, the cards looking idle).
+constexpr unsigned kBlockingSync = 0x04;
 
 class Logger : public nvinfer1::ILogger
 {
@@ -157,9 +163,16 @@ public:
         }
     }
 
-    bool init(const QString &modelPath, const QString &cacheDir, QString *error)
+    bool init(const QString &modelPath, const QString &cacheDir, const QString &cardPci, QString *error)
     {
-        if (!m_cuda.load(error) || !m_cuda.ok(m_cuda.init(0), error, "starting") || !m_cuda.ok(m_cuda.deviceGet(&m_device, 0), error, "the card")
+        // The card: CUDA's device at that PCI address (its own order is the fastest first, not the system's).
+        const int ordinal = cudaOrdinal(cardPci);
+        if (ordinal < 0) {
+            *error = QStringLiteral("CUDA does not see the card at %1.").arg(cardPci);
+            return false;
+        }
+        if (!m_cuda.load(error) || !m_cuda.ok(m_cuda.init(0), error, "starting") || !m_cuda.ok(m_cuda.deviceGet(&m_device, ordinal), error, "the card")
+            || (m_cuda.primarySetFlags && (m_cuda.primarySetFlags(m_device, kBlockingSync), false))
             || !m_cuda.ok(m_cuda.primaryRetain(&m_cudaContext, m_device), error, "the card's context")
             || !m_cuda.ok(m_cuda.setCurrent(m_cudaContext), error, "the card's context")) {
             return false;
@@ -492,10 +505,10 @@ private:
 
 } // namespace
 
-std::unique_ptr<DepthRunner> createTensorRtRunner(const QString &modelPath, const QString &cacheDir, QString *error)
+std::unique_ptr<DepthRunner> createTensorRtRunner(const QString &modelPath, const QString &cacheDir, const QString &cardPci, QString *error)
 {
     auto runner = std::make_unique<TensorRtRunner>();
-    if (!runner->init(modelPath, cacheDir, error)) {
+    if (!runner->init(modelPath, cacheDir, cardPci, error)) {
         return nullptr;
     }
     return runner;

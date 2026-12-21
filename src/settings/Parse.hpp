@@ -248,4 +248,89 @@ inline QStringList parseDnsServers(const QString &text)
     return servers;
 }
 
+//! What RiftLinux starts when the headset is put on or picked up (riftlinux-setup autostart target status).
+struct AutostartTarget {
+    enum class Kind { Unknown, SteamVr, RiftHome, App };
+    Kind kind = Kind::Unknown;
+    QString app; //!< App: its command line
+};
+
+//! The status's first line: "target: steamvr", "target: rift-home" or "target: app <command>"; Unknown otherwise.
+inline AutostartTarget parseAutostartTarget(const QString &status)
+{
+    const QString line = status.section(QLatin1Char('\n'), 0, 0).trimmed();
+    if (!line.startsWith(QLatin1String("target:"))) {
+        return {};
+    }
+    const QString value = line.mid(7).trimmed();
+    if (value == QLatin1String("steamvr")) {
+        return {AutostartTarget::Kind::SteamVr, {}};
+    }
+    if (value == QLatin1String("rift-home")) {
+        return {AutostartTarget::Kind::RiftHome, {}};
+    }
+    if (value.startsWith(QLatin1String("app ")) && value.size() > 4) {
+        return {AutostartTarget::Kind::App, value.mid(4).trimmed()};
+    }
+    return {};
+}
+
+/*!
+ * A command line's program (its first word, as a POSIX shell reads it: '...' and "..." quoting, a backslash escaping the
+ * next character).
+ */
+inline QString commandProgram(const QString &command)
+{
+    QString word;
+    QChar quote;
+    for (qsizetype i = 0; i < command.size(); ++i) {
+        const QChar c = command.at(i);
+        if (!quote.isNull()) {
+            if (c == quote) {
+                quote = QChar();
+            } else if (c == QLatin1Char('\\') && quote == QLatin1Char('"') && i + 1 < command.size()) {
+                word += command.at(++i);
+            } else {
+                word += c;
+            }
+        } else if (c == QLatin1Char('\'') || c == QLatin1Char('"')) {
+            quote = c;
+        } else if (c == QLatin1Char('\\') && i + 1 < command.size()) {
+            word += command.at(++i);
+        } else if (c.isSpace()) {
+            if (!word.isEmpty()) {
+                break;
+            }
+        } else {
+            word += c;
+        }
+    }
+    return word;
+}
+
+//! Whether @p command starts Rift Home: its program is rift-home-start (installed) or rift-home-start.sh (a source tree).
+inline bool startsRiftHome(const QString &command)
+{
+    const QString name = commandProgram(command).section(QLatin1Char('/'), -1);
+    return name == QLatin1String("rift-home-start") || name == QLatin1String("rift-home-start.sh");
+}
+
+/*!
+ * riftlinux-setup's arguments for Rift Home on (started as @p startCommand: how this Rift Home was started) or off
+ * (SteamVR again, RiftLinux's own). The installed rift-home-start alone is RiftLinux's "rift-home"; any other way (the
+ * source tree's script, options given) is that app's command line.
+ */
+inline QStringList autostartArguments(bool on, const QString &startCommand)
+{
+    const QStringList base{QStringLiteral("autostart"), QStringLiteral("target")};
+    if (!on) {
+        return base + QStringList{QStringLiteral("steamvr")};
+    }
+    const QString command = startCommand.trimmed();
+    if (command.isEmpty() || command == QLatin1String("rift-home-start") || command.endsWith(QLatin1String("/rift-home-start"))) {
+        return base + QStringList{QStringLiteral("rift-home")};
+    }
+    return base + QStringList{QStringLiteral("app"), command};
+}
+
 } // namespace RiftHome::Settings

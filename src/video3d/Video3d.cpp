@@ -9,6 +9,8 @@
 #include <dlfcn.h>
 #include <link.h>
 
+#include <algorithm>
+
 namespace RiftHome::Video3d
 {
 
@@ -49,7 +51,7 @@ const std::vector<DepthModel> &depthModels()
                         "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04", 49642442)},
          QStringLiteral("Apache-2.0"),
          QStringLiteral("Depth Anything V2 (onnx-community on Hugging Face)"),
-         QStringLiteral("Small and fast. Its depth can flicker a little between frames."),
+         QStringLiteral("Small and fast, for slower graphics cards."),
          false},
         {QStringLiteral("distill-any-depth-small"),
          QStringLiteral("Distill Any Depth Small"),
@@ -119,7 +121,7 @@ const DepthModel *depthModelAt(const QString &path)
 
 QString runtimeId(Runtime runtime)
 {
-    return runtime == Runtime::TensorRt ? QStringLiteral("tensorrt") : QStringLiteral("onnxruntime");
+    return runtime == Runtime::TensorRt ? QStringLiteral("tensorrt") : runtime == Runtime::OpenVino ? QStringLiteral("openvino") : QStringLiteral("onnxruntime");
 }
 
 std::optional<Runtime> runtimeFromId(const QString &id)
@@ -130,7 +132,49 @@ std::optional<Runtime> runtimeFromId(const QString &id)
     if (id == QLatin1String("onnxruntime")) {
         return Runtime::OnnxRuntime;
     }
+    if (id == QLatin1String("openvino")) {
+        return Runtime::OpenVino;
+    }
     return std::nullopt;
+}
+
+QString depthCardId(DepthCard card)
+{
+    return card == DepthCard::Second ? QStringLiteral("second") : QStringLiteral("headset");
+}
+
+DepthCard depthCardFromId(const QString &id)
+{
+    return id == QLatin1String("second") ? DepthCard::Second : DepthCard::Headset;
+}
+
+bool runsOnCard(Runtime runtime, uint32_t vendorId, const QStringList &onnxProviders)
+{
+    constexpr uint32_t kNvidia = 0x10de, kAmd = 0x1002, kIntel = 0x8086;
+    const auto onnxRuns = [&](std::initializer_list<const char *> providers) {
+        return std::any_of(providers.begin(), providers.end(), [&](const char *p) {
+            return onnxProviders.contains(QLatin1String(p));
+        });
+    };
+    switch (runtime) {
+    case Runtime::TensorRt:
+        return vendorId == kNvidia;
+    case Runtime::OnnxRuntime:
+        return (vendorId == kNvidia && onnxRuns({"CUDA", "TensorRT"})) || (vendorId == kAmd && onnxRuns({"ROCm", "MIGraphX"}))
+            || (vendorId == kIntel && onnxRuns({"OpenVINO"}));
+    case Runtime::OpenVino:
+        return vendorId == kIntel;
+    }
+    return false;
+}
+
+Runtime runtimeForCard(Runtime chosen, uint32_t vendorId, const QStringList &onnxProviders, bool tensorRt)
+{
+    constexpr uint32_t kNvidia = 0x10de, kIntel = 0x8086;
+    if (runsOnCard(chosen, vendorId, onnxProviders)) {
+        return chosen;
+    }
+    return vendorId == kIntel ? Runtime::OpenVino : vendorId == kNvidia && tensorRt ? Runtime::TensorRt : Runtime::OnnxRuntime;
 }
 
 namespace
@@ -201,9 +245,29 @@ RuntimeStatus onnxRuntimeStatus()
     return status;
 }
 
+RuntimeStatus openVinoStatus()
+{
+    RuntimeStatus status;
+    QStringList names{QStringLiteral("libopenvino_c.so")};
+    for (const char *dir : {"/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/opt/intel/openvino/runtime/lib/intel64"}) {
+        for (const QString &file : QDir(QString::fromLatin1(dir)).entryList({QStringLiteral("libopenvino_c.so.*")}, QDir::Files, QDir::Name | QDir::Reversed)) {
+            names << QString::fromLatin1(dir) + QLatin1Char('/') + file;
+        }
+    }
+    for (const QString &name : names) {
+        status.library = findLibrary({name.toLocal8Bit().constData()});
+        if (!status.library.isEmpty()) {
+            status.available = true;
+            return status;
+        }
+    }
+    status.reason = QStringLiteral("OpenVINO is not installed (its libopenvino_c).");
+    return status;
+}
+
 RuntimeStatus runtimeStatus(Runtime runtime)
 {
-    return runtime == Runtime::TensorRt ? tensorRtStatus() : onnxRuntimeStatus();
+    return runtime == Runtime::TensorRt ? tensorRtStatus() : runtime == Runtime::OpenVino ? openVinoStatus() : onnxRuntimeStatus();
 }
 
 float depthStrength(const QString &choice)
@@ -216,6 +280,54 @@ bool ready(const QJsonObject &video3d)
     const std::optional<Runtime> runtime = runtimeFromId(video3d.value(QStringLiteral("runtime")).toString());
     const DepthModel *model = depthModel(video3d.value(QStringLiteral("model")).toString());
     return runtime && model && modelDownloaded(*model) && runtimeStatus(*runtime).available;
+}
+
+SetupNeed setupNeed(const QJsonObject &video3d)
+{
+    if (ready(video3d)) {
+        return {};
+    }
+    const QString where = QStringLiteral("Settings, Display & Room, 3D setup");
+    const DepthModel *model = depthModel(video3d.value(QStringLiteral("model")).toString());
+    const bool modelReady = model && modelDownloaded(*model);
+    const bool anyDownloaded = std::any_of(depthModels().begin(), depthModels().end(), [](const DepthModel &m) {
+        return modelDownloaded(m);
+    });
+    // The model's step, as said after the runtime's (or alone).
+    const QString useModel = anyDownloaded ? QStringLiteral("press Use on a downloaded depth model") : QStringLiteral("download a depth model and press Use");
+    const std::optional<Runtime> runtime = runtimeFromId(video3d.value(QStringLiteral("runtime")).toString());
+    const RuntimeStatus status = runtime ? runtimeStatus(*runtime) : RuntimeStatus{};
+    if (!runtime || !status.available) {
+        if (!tensorRtStatus().available && !onnxRuntimeStatus().available && !openVinoStatus().available) {
+            return {QStringLiteral("No 3D runtime installed"),
+                    QStringLiteral("Install ONNX Runtime (any graphics card), TensorRT (NVIDIA) or OpenVINO (Intel Arc), then choose it and a "
+                                   "depth model in %1.").arg(where),
+                    QStringLiteral("Install ONNX Runtime (any graphics card), TensorRT on an NVIDIA card or OpenVINO on an Intel Arc card, "
+                                   "then open this again.")};
+        }
+        if (!runtime) {
+            if (modelReady) {
+                return {QStringLiteral("No runtime selected"), QStringLiteral("Open %1 and choose a runtime.").arg(where), QStringLiteral("Choose a runtime.")};
+            }
+            return {QStringLiteral("No runtime or depth model selected"),
+                    QStringLiteral("Open %1, choose a runtime, then %2.").arg(where, useModel),
+                    QStringLiteral("Choose a runtime, then %1.").arg(useModel)};
+        }
+        const QString name = *runtime == Runtime::TensorRt ? QStringLiteral("TensorRT") : *runtime == Runtime::OpenVino ? QStringLiteral("OpenVINO")
+                                                                                                                        : QStringLiteral("ONNX Runtime");
+        const QString reason = status.reason.isEmpty() ? QString() : status.reason + QLatin1Char(' ');
+        const QString then = modelReady ? QString() : QStringLiteral(", then %1").arg(useModel);
+        return {QStringLiteral("%1 is not available").arg(name),
+                QStringLiteral("%1Choose another runtime in %2%3.").arg(reason, where, then),
+                QStringLiteral("%1Choose another runtime%2.").arg(reason, then)};
+    }
+    if (model) { // chosen, not downloaded (deleted since)
+        return {QStringLiteral("%1 is not downloaded").arg(model->name),
+                QStringLiteral("Open %1 and download it, or press Use on another depth model.").arg(where),
+                QStringLiteral("Download it, or press Use on another depth model.")};
+    }
+    return {QStringLiteral("No depth model selected"), QStringLiteral("Open %1 and %2.").arg(where, useModel),
+            useModel.left(1).toUpper() + useModel.mid(1) + QLatin1Char('.')};
 }
 
 } // namespace RiftHome::Video3d

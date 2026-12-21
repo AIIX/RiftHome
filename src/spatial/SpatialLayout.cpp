@@ -116,12 +116,17 @@ SpatialLayout::SpatialLayout(const LayoutOptions &options)
 
 float SpatialLayout::widthMeters(const SpatialWindow &window) const
 {
-    return window.widthPx / m_options.pixelsPerMeter * window.scale;
+    return unscaledWidth(window) * window.scale;
 }
 
 float SpatialLayout::heightMeters(const SpatialWindow &window) const
 {
-    return window.heightPx / m_options.pixelsPerMeter * window.scale;
+    return window.heightPx * window.stretchY / m_options.pixelsPerMeter * window.scale;
+}
+
+float SpatialLayout::unscaledWidth(const SpatialWindow &window) const
+{
+    return window.widthPx * window.stretchX / m_options.pixelsPerMeter;
 }
 
 void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &head)
@@ -179,12 +184,12 @@ void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &hea
                 // Only while fullscreen: an app that leaves fullscreen by itself (mpv's own key) is not a size of the screen.
                 if (changed && window.fullscreen && m_cinemaRestore && window.widthPx > 0 && near(window.widthPx, m_cinemaRestore->widthPx)
                     && near(window.heightPx, m_cinemaRestore->heightPx)) {
-                    window.scale = m_cinemaRestore->width / (window.widthPx / m_options.pixelsPerMeter);
+                    window.scale = m_cinemaRestore->width / unscaledWidth(window);
                     m_cinemaRestore.reset();
                 } else if (changed && window.fullscreen && hasAskedSize(window)) {
                     // The user's own size (the resize button): its scale stays, more pixels a larger screen.
                 } else if (window.widthPx > 0 && pixelsBefore != window.widthPx && widthBefore > 0.0f) {
-                    window.scale = widthBefore / (window.widthPx / m_options.pixelsPerMeter);
+                    window.scale = widthBefore / unscaledWidth(window);
                 }
                 continue;
             }
@@ -202,7 +207,7 @@ void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &hea
                     window.tilt = 0.0f;
                     window.turn = 0.0f;
                     if (window.widthPx > 0) {
-                        window.scale = m_options.cinemaWidth / (window.widthPx / m_options.pixelsPerMeter);
+                        window.scale = m_options.cinemaWidth / unscaledWidth(window);
                     }
                     moveAsideFrom(window.windowId, head); // nothing nearer hides it (a game started from Steam)
                 } else {
@@ -217,7 +222,7 @@ void SpatialLayout::sync(const std::vector<WindowInfo> &windows, const Pose &hea
             } else if (window.fullscreen && window.widthPx > 0 && pixelsBefore != window.widthPx && widthBefore > 0.0f) {
                 // Fullscreen: the screen keeps its width (the user may have scaled it; it snapped back every
                 // frame) when the app changes its pixel size.
-                window.scale = widthBefore / (window.widthPx / m_options.pixelsPerMeter);
+                window.scale = widthBefore / unscaledWidth(window);
             }
             if (!window.fullscreen && info.maximized != window.maximized) {
                 // Maximized: twice the pixels, as large in the room (its scale halves); back, its own scale again. Made
@@ -868,7 +873,7 @@ void SpatialLayout::makeMain(int windowId, const Pose &head)
         const Vec3 position = head.position + directionOf(azimuth) * distance + Vec3{0.0f, m_options.height, 0.0f};
         window.pose = {Quat::fromYaw(arcYaw(position, head.position)), position};
         if (window.widthPx > 0) {
-            window.scale = std::clamp(m_options.mainWidth / (window.widthPx / m_options.pixelsPerMeter), kMinScale, kMaxMainScale);
+            window.scale = std::clamp(m_options.mainWidth / unscaledWidth(window), kMinScale, kMaxMainScale);
         }
     }
     window.tilt = 0.0f;
@@ -986,7 +991,7 @@ void SpatialLayout::enterCinema(int windowId, const Pose &head)
     window.turn = 0.0f;
     window.follow = false;
     if (window.widthPx > 0) {
-        window.scale = width / (window.widthPx / m_options.pixelsPerMeter);
+        window.scale = width / unscaledWidth(window);
     }
     m_dirty = true;
 }
@@ -1021,7 +1026,7 @@ void SpatialLayout::leaveCinema()
     // was not fullscreen goes back when the app leaves fullscreen (the next syncs say).
     window.fullscreen = m_beforeCinema.fullscreen;
     if (window.fullscreen && window.widthPx > 0 && m_beforeCinema.widthPx > 0) {
-        window.scale = widthMeters(m_beforeCinema) / (window.widthPx / m_options.pixelsPerMeter); // its width, at today's pixels
+        window.scale = widthMeters(m_beforeCinema) / unscaledWidth(window); // its width, at today's pixels
     }
     window.windowedPose = m_beforeCinema.windowedPose;
     window.windowedScale = m_beforeCinema.windowedScale;
@@ -1130,6 +1135,7 @@ bool SpatialLayout::toggleVideo3d(int windowId)
     }
     it->second.video3d = !it->second.video3d;
     it->second.stereo = Stereo::Off;
+    it->second.stretchX = it->second.stretchY = 1.0f;
     m_dirty = true;
     return it->second.video3d;
 }
@@ -1138,6 +1144,19 @@ void SpatialLayout::setStereo(int windowId, Stereo mode)
 {
     if (const auto it = m_windows.find(windowId); it != m_windows.end() && it->second.stereo != mode) {
         it->second.stereo = mode;
+        if (mode == Stereo::Off) {
+            it->second.stretchX = it->second.stretchY = 1.0f;
+        }
+        m_dirty = true;
+    }
+}
+
+void SpatialLayout::setStretch(int windowId, float stretchX, float stretchY)
+{
+    if (const auto it = m_windows.find(windowId);
+        it != m_windows.end() && (it->second.stretchX != stretchX || it->second.stretchY != stretchY)) {
+        it->second.stretchX = stretchX;
+        it->second.stretchY = stretchY;
         m_dirty = true;
     }
 }

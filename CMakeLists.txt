@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.25)
-project(RiftHome VERSION 0.1.2 LANGUAGES C CXX)
+project(RiftHome VERSION 0.1.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,7 +80,11 @@ target_link_libraries(rift_spatial PUBLIC Qt6::Core)
 # when the user has them (dlopen), so neither is needed to build or run.
 find_package(Threads REQUIRED)
 add_library(rift_video3d STATIC src/video3d/Video3d.cpp src/video3d/DepthRunner.cpp src/video3d/OnnxRuntimeRunner.cpp
-                                src/video3d/TensorRtRunner.cpp src/video3d/DepthWorker.cpp src/video3d/Stereo3d.cpp)
+                                src/video3d/TensorRtRunner.cpp src/video3d/OpenVinoRunner.cpp src/video3d/CardOrdinal.cpp
+                                src/video3d/DepthWorker.cpp src/video3d/Stereo3d.cpp src/video3d/Classic3d.cpp src/video3d/Recorder.cpp)
+# Rift Home 0.1.2's shift, kept exactly: its loops vectorised by the compiler (the same operations in the same order,
+# the same values) instead of rewritten.
+set_source_files_properties(src/video3d/Classic3d.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(rift_video3d PUBLIC src)
 target_include_directories(rift_video3d SYSTEM PRIVATE third_party/tensorrt/include third_party/tensorrt/cuda third_party/onnxruntime/include)
 target_link_libraries(rift_video3d PUBLIC Qt6::Core Threads::Threads ${CMAKE_DL_LIBS})
@@ -118,14 +122,17 @@ add_custom_command(
 # A window's 3D (video in 3D): its picture made small for the depth model, and the right eye's picture from its depth.
 set(VIDEO3D_PROBE_SHADER ${CMAKE_SOURCE_DIR}/src/xr/shaders/video3d_probe.comp)
 set(VIDEO3D_WARP_SHADER ${CMAKE_SOURCE_DIR}/src/xr/shaders/video3d_warp.comp)
+set(VIDEO3D_WARP_CLASSIC_SHADER ${CMAKE_SOURCE_DIR}/src/xr/shaders/video3d_warp_classic.comp)
 add_custom_command(
     OUTPUT ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${SHADER_OUT}/video3d_probe_rgba16f.spv.h ${SHADER_OUT}/video3d_warp_rgba8.spv.h
-           ${SHADER_OUT}/video3d_warp_rgba16f.spv.h
+           ${SHADER_OUT}/video3d_warp_rgba16f.spv.h ${SHADER_OUT}/video3d_warp_classic_rgba8.spv.h ${SHADER_OUT}/video3d_warp_classic_rgba16f.spv.h
     COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -o ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${VIDEO3D_PROBE_SHADER}
     COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/video3d_probe_rgba16f.spv.h ${VIDEO3D_PROBE_SHADER}
     COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -o ${SHADER_OUT}/video3d_warp_rgba8.spv.h ${VIDEO3D_WARP_SHADER}
     COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/video3d_warp_rgba16f.spv.h ${VIDEO3D_WARP_SHADER}
-    DEPENDS ${VIDEO3D_PROBE_SHADER} ${VIDEO3D_WARP_SHADER}
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -o ${SHADER_OUT}/video3d_warp_classic_rgba8.spv.h ${VIDEO3D_WARP_CLASSIC_SHADER}
+    COMMAND ${GLSLC} -fshader-stage=comp -mfmt=c -O -DOUTPUT_FLOAT -o ${SHADER_OUT}/video3d_warp_classic_rgba16f.spv.h ${VIDEO3D_WARP_CLASSIC_SHADER}
+    DEPENDS ${VIDEO3D_PROBE_SHADER} ${VIDEO3D_WARP_SHADER} ${VIDEO3D_WARP_CLASSIC_SHADER}
     COMMENT "Compiling the 3D video shaders")
 # The controllers in the room (Rift Home's own models): a vertex and a fragment shader.
 add_custom_command(
@@ -145,6 +152,7 @@ add_custom_target(rift_shaders DEPENDS ${SHADER_OUT}/window_rgba8.spv.h ${SHADER
                                        ${SHADER_OUT}/resample_rgba8.spv.h ${SHADER_OUT}/resample_rgba16f.spv.h
                                        ${SHADER_OUT}/video3d_probe_rgba8.spv.h ${SHADER_OUT}/video3d_probe_rgba16f.spv.h
                                        ${SHADER_OUT}/video3d_warp_rgba8.spv.h ${SHADER_OUT}/video3d_warp_rgba16f.spv.h
+                                       ${SHADER_OUT}/video3d_warp_classic_rgba8.spv.h ${SHADER_OUT}/video3d_warp_classic_rgba16f.spv.h
                                       
                                        ${SHADER_OUT}/controller_vert.spv.h ${SHADER_OUT}/controller_frag.spv.h
                                        ${SHADER_OUT}/scene_vert.spv.h ${SHADER_OUT}/scene_frag.spv.h)
@@ -196,7 +204,7 @@ target_link_libraries(rift_wayland PUBLIC
 )
 
 # The GPU's path (which GPU, video decoding, Firefox's preferences): Rift Home's own choice on any machine.
-add_library(rift_gpu STATIC src/app/GpuProfile.cpp src/app/Command.cpp src/app/FirefoxPrefs.cpp src/app/Chromium.cpp)
+add_library(rift_gpu STATIC src/app/GpuProfile.cpp src/app/Command.cpp src/app/FirefoxPrefs.cpp src/app/Chromium.cpp src/app/FlatpakGl.cpp)
 target_include_directories(rift_gpu PUBLIC src)
 target_link_libraries(rift_gpu PUBLIC Qt6::Core PkgConfig::LIBDRM PkgConfig::VULKAN)
 target_compile_options(rift_gpu PRIVATE -Wno-missing-field-initializers) # Vulkan's structs: sType only, the rest zero
@@ -227,7 +235,7 @@ if(Qt6Quick_FOUND AND Qt6QuickControls2_FOUND)
     qt_add_executable(rift-home-settings src/settings/main.cpp src/settings/Backends.cpp src/settings/Authentication.cpp src/settings/Video3dSetup.cpp)
     qt_add_resources(rift-home-settings settings_qml PREFIX "/qml" BASE src/settings/qml FILES ${SETTINGS_QML})
     target_include_directories(rift-home-settings PRIVATE src)
-    target_link_libraries(rift-home-settings PRIVATE rift_spatial rift_room rift_video3d Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Network Qt6::DBus)
+    target_link_libraries(rift-home-settings PRIVATE rift_spatial rift_room rift_video3d rift_gpu Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Network Qt6::DBus)
     if(POLKIT_AGENT_FOUND)
         target_compile_definitions(rift-home-settings PRIVATE RIFT_HOME_POLKIT)
         target_link_libraries(rift-home-settings PRIVATE PkgConfig::POLKIT_AGENT)
@@ -265,6 +273,13 @@ add_test(NAME tst_gpuprofile COMMAND tst_gpuprofile)
 add_executable(tst_firefoxprefs tests/app/tst_firefoxprefs.cpp)
 target_link_libraries(tst_firefoxprefs PRIVATE rift_gpu Qt6::Test)
 add_test(NAME tst_firefoxprefs COMMAND tst_firefoxprefs)
+add_executable(tst_shmdamage tests/wayland/tst_shmdamage.cpp)
+target_include_directories(tst_shmdamage PRIVATE src)
+target_link_libraries(tst_shmdamage PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME tst_shmdamage COMMAND tst_shmdamage)
+add_executable(tst_flatpakgl tests/app/tst_flatpakgl.cpp)
+target_link_libraries(tst_flatpakgl PRIVATE rift_gpu Qt6::Test)
+add_test(NAME tst_flatpakgl COMMAND tst_flatpakgl)
 add_executable(tst_chromium tests/app/tst_chromium.cpp)
 target_link_libraries(tst_chromium PRIVATE rift_gpu Qt6::Test)
 add_test(NAME tst_chromium COMMAND tst_chromium)
@@ -306,11 +321,44 @@ target_include_directories(tst_resample PRIVATE src ${SHADER_OUT})
 target_compile_options(tst_resample PRIVATE -Wno-missing-field-initializers)
 target_link_libraries(tst_resample PRIVATE PkgConfig::VULKAN Qt6::Test)
 add_test(NAME tst_resample COMMAND tst_resample)
+# Replaying 3D video recordings (tools/video3d-replay): the warp shader on a Vulkan device of its own, for its tests
+# and the replay tool.
+add_library(rift_video3d_replay STATIC tools/video3d-replay/WarpRunner.cpp tools/video3d-replay/Replay.cpp)
+add_dependencies(rift_video3d_replay rift_shaders)
+target_include_directories(rift_video3d_replay PUBLIC tools/video3d-replay PRIVATE ${SHADER_OUT})
+target_compile_options(rift_video3d_replay PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(rift_video3d_replay PUBLIC rift_video3d PkgConfig::VULKAN Qt6::Core)
+add_executable(rift-video3d-replay tools/video3d-replay/main.cpp)
+target_link_libraries(rift-video3d-replay PRIVATE rift_video3d_replay Qt6::Gui)
+add_executable(tst_replay tests/video3d/tst_replay.cpp)
+target_link_libraries(tst_replay PRIVATE rift_video3d_replay Qt6::Test)
+add_test(NAME tst_replay COMMAND tst_replay)
+add_executable(tst_video3dwarp tests/xr/tst_video3dwarp.cpp)
+target_include_directories(tst_video3dwarp PRIVATE src)
+target_link_libraries(tst_video3dwarp PRIVATE rift_video3d_replay Qt6::Test)
+add_test(NAME tst_video3dwarp COMMAND tst_video3dwarp)
+# Measuring the 3D video pipeline against known truth (tools/video3d-metrics): synthetic scenes through its own stages
+# and shaders, measured along the true correspondences.
+add_library(rift_video3d_metrics STATIC tools/video3d-metrics/Synthetic.cpp tools/video3d-metrics/Measures.cpp tools/video3d-metrics/Sequence.cpp)
+target_include_directories(rift_video3d_metrics PUBLIC tools/video3d-metrics PRIVATE src)
+target_link_libraries(rift_video3d_metrics PUBLIC rift_video3d_replay)
+add_executable(rift-video3d-metrics tools/video3d-metrics/main.cpp)
+target_include_directories(rift-video3d-metrics PRIVATE src)
+target_link_libraries(rift-video3d-metrics PRIVATE rift_video3d_metrics)
+add_executable(tst_metrics tests/video3d/tst_metrics.cpp)
+target_link_libraries(tst_metrics PRIVATE rift_video3d_metrics Qt6::Test)
+add_test(NAME tst_metrics COMMAND tst_metrics)
+add_executable(tst_recorder tests/video3d/tst_recorder.cpp)
+target_link_libraries(tst_recorder PRIVATE rift_video3d Qt6::Test)
+add_test(NAME tst_recorder COMMAND tst_recorder)
 add_executable(tst_mpv tests/app/tst_mpv.cpp src/app/MpvWatcher.cpp)
 target_include_directories(tst_mpv PRIVATE src)
 target_compile_definitions(tst_mpv PRIVATE RIFT_HOME_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tst_mpv PRIVATE rift_gpu Qt6::Test)
 add_test(NAME tst_mpv COMMAND tst_mpv)
+add_executable(tst_applauncher tests/app/tst_applauncher.cpp src/app/AppLauncher.cpp src/app/MpvWatcher.cpp)
+target_link_libraries(tst_applauncher PRIVATE rift_gpu Qt6::Test)
+add_test(NAME tst_applauncher COMMAND tst_applauncher)
 add_executable(tst_keyboard tests/spatial/tst_keyboard.cpp)
 target_link_libraries(tst_keyboard PRIVATE rift_spatial Qt6::Test)
 add_test(NAME tst_keyboard COMMAND tst_keyboard)

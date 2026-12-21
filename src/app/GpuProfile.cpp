@@ -93,9 +93,16 @@ void classifyWithVulkan(std::vector<GpuDevice> &devices)
             })) {
             continue;
         }
+        const bool pciInfo = std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties &e) {
+            return std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
+        });
         VkPhysicalDeviceDrmPropertiesEXT drm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDevicePCIBusInfoPropertiesEXT bus{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         properties.pNext = &drm;
+        drm.pNext = &ids;
+        ids.pNext = pciInfo ? &bus : nullptr;
         vkGetPhysicalDeviceProperties2(device, &properties);
         if (!drm.hasRender) {
             continue; // a software renderer
@@ -107,6 +114,11 @@ void classifyWithVulkan(std::vector<GpuDevice> &devices)
                 gpu.kind = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? GpuDevice::Kind::Discrete
                     : properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? GpuDevice::Kind::Integrated
                                                                                                    : GpuDevice::Kind::Unknown;
+                gpu.name = QString::fromUtf8(properties.properties.deviceName);
+                gpu.uuid = QByteArray(reinterpret_cast<const char *>(ids.deviceUUID), VK_UUID_SIZE);
+                if (pciInfo) {
+                    gpu.pci = QString::asprintf("%04x:%02x:%02x.%x", bus.pciDomain, bus.pciBus, bus.pciDevice, bus.pciFunction);
+                }
             }
         }
     }
@@ -149,7 +161,17 @@ QString vendorName(GpuVendor vendor)
 
 } // namespace
 
-GpuProfile GpuProfile::detect()
+QString GpuProfile::headsetCardFile(const QString &stateDir)
+{
+    return stateDir + QStringLiteral("/headset-gpu");
+}
+
+QString GpuProfile::rememberedHeadsetCard(const QString &stateDir)
+{
+    return readLine(headsetCardFile(stateDir));
+}
+
+GpuProfile GpuProfile::detect(const QString &headsetPci)
 {
     GpuProfile profile;
     const QDir drm(QStringLiteral("/sys/class/drm"));
@@ -178,14 +200,14 @@ GpuProfile GpuProfile::detect()
     if (profile.devices.size() > 1) {
         classifyWithVulkan(profile.devices); // (one GPU: nothing to choose between)
     }
-    profile.chosen = choose(profile.devices);
+    profile.chosen = choose(profile.devices, headsetPci);
     profile.vaapiDrivers = installedVaapiDrivers();
     profile.nvidiaOpenModules = readLine(QStringLiteral("/proc/driver/nvidia/version")).contains(QLatin1String("Open Kernel Module"));
     profile.nvidiaModeset = readLine(QStringLiteral("/sys/module/nvidia_drm/parameters/modeset")) == QLatin1String("Y");
     return profile;
 }
 
-std::optional<size_t> GpuProfile::choose(const std::vector<GpuDevice> &devices)
+std::optional<size_t> GpuProfile::choose(const std::vector<GpuDevice> &devices, const QString &headsetPci)
 {
     const auto first = [&](auto &&test) -> std::optional<size_t> {
         for (size_t i = 0; i < devices.size(); ++i) {
@@ -198,8 +220,15 @@ std::optional<size_t> GpuProfile::choose(const std::vector<GpuDevice> &devices)
     if (auto i = first([](const GpuDevice &gpu) { return gpu.headset; })) {
         return i;
     }
-    // No headset seen (the CV1 shows its display only once a runtime wakes it): the dedicated GPU, where VR outputs
-    // are (a laptop's HDMI port is on it; machines have one, with the processor's own beside it at most).
+    // No headset seen (the CV1 shows its display only once a runtime wakes it): the card it was on last time.
+    if (auto i = first([&](const GpuDevice &gpu) { return !headsetPci.isEmpty() && gpu.pci == headsetPci; })) {
+        return i;
+    }
+    // Else the dedicated GPU, where VR outputs are (a laptop's HDMI port is on it). Of several (a second card beside
+    // the desktop's), the boot GPU's first: the desktop's card, where the headset is plugged in most.
+    if (auto i = first([](const GpuDevice &gpu) { return gpu.kind == GpuDevice::Kind::Discrete && gpu.bootVga; })) {
+        return i;
+    }
     if (auto i = first([](const GpuDevice &gpu) { return gpu.kind == GpuDevice::Kind::Discrete; })) {
         return i;
     }
@@ -233,6 +262,16 @@ GpuVendor GpuProfile::vendorOf(uint32_t pciVendor)
     default:
         return GpuVendor::Other;
     }
+}
+
+const GpuDevice *GpuProfile::secondCard() const
+{
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (devices[i].kind == GpuDevice::Kind::Discrete && (!chosen || i != *chosen)) {
+            return &devices[i];
+        }
+    }
+    return nullptr;
 }
 
 const GpuDevice *GpuProfile::gpu() const
@@ -349,6 +388,12 @@ QString GpuProfile::describe() const
         }
         if (gpu.kind != GpuDevice::Kind::Unknown) {
             line += gpu.kind == GpuDevice::Kind::Discrete ? QStringLiteral(", dedicated") : QStringLiteral(", integrated");
+        }
+        if (!gpu.name.isEmpty()) {
+            line += QStringLiteral(", %1%2").arg(gpu.name, gpu.pci.isEmpty() ? QString() : QStringLiteral(" at ") + gpu.pci);
+        }
+        if (secondCard() == &gpu) {
+            line += QStringLiteral(", the second card");
         }
         if (gpu.headset) {
             line += QStringLiteral(", drives the headset");

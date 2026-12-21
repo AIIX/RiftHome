@@ -132,44 +132,55 @@ How the room looks in cinema mode: **Dark** (black), **Dim** (the default) or **
 
 | Option | What it does |
 | --- | --- |
-| 2D video in 3D | Shows whether converting 2D video to 3D is set up. **3D setup** opens a sheet where you choose a runtime and a depth model and set the depth and look. Once both are ready, the 3D button in a window's menu also converts 2D video ([Using Rift Home](using-rift-home.md#3d-video)). |
+| 2D video in 3D | Shows whether converting 2D video to 3D is set up. Until it is, it names in amber what is missing: "No depth model selected", "No runtime selected", "<runtime> is not available" or "<model> is not downloaded". **3D setup** opens a sheet where you choose a runtime, a graphics card and a depth model and set the depth and look. Once they are ready, the 3D button in a window's menu also converts 2D video ([Using Rift Home](using-rift-home.md#3d-video)). |
 
 The 3D button in every window's menu plays 3D films (side by side or top and bottom) in 3D without any setup: Rift
-Home detects the layout and sends each eye its half of the picture. Converting ordinary 2D video to 3D is
-experimental and needs the 3D setup: a depth model estimates how far away each part of the picture is, and Rift Home
-renders a separate view for each eye. The 3D setup sheet starts with notes on what to expect, followed by these
-parts:
+Home detects the layout and sends each eye its half of the picture. Converting ordinary 2D video to 3D needs the 3D
+setup: a depth model estimates how far away each part of the picture is, and Rift Home renders a separate view for
+each eye. Until 2D video is ready, the 3D setup sheet names what is still missing at its
+top, in amber, with what to do: for example "No depth model selected. Press Use on a downloaded depth model." The
+sheet has these parts:
 
 - **Depth.** How strong the 3D effect is on 2D video: **Low** (gentle, comfortable for long films), **Moderate** (the
-  default) or **High** (objects stand well out of the screen, and edges show more). **Look** is **Classic** (the
+  default) or **High** (objects stand well out of the screen). **Look** is **Classic** (the
   depth as the model estimates it) or **Rounder** (more volume and sharper outlines on people and objects, with the
   edges of the picture kept still). Changes apply immediately, while the film plays.
 - **Runtime.** The software that runs the model. **TensorRT** is NVIDIA's and the fastest choice on an NVIDIA card.
   The first time it uses a model, it prepares the model for your card, which takes about a minute and happens only
   once. **ONNX Runtime** works with any graphics card it was built for (CUDA, ROCm, MIGraphX or OpenVINO). A build
   without graphics card support runs on the processor, which is far too slow for video, and the sheet warns about it
-  in amber. A runtime that is not installed is greyed out with the reason. Rift Home does not include either runtime;
-  install one from your distribution or its vendor ([Troubleshooting](troubleshooting.md#3d-video-does-not-start)).
-- **Model.** Rift Home does not include a model either. You download one here from its authors' release, and Rift
-  Home checks the file before using it. Each model shows its size, licence and source, with Download, Use and Delete
-  buttons.
+  in amber. **OpenVINO** is Intel's, for Intel Arc cards; it prepares a model in a few seconds the first time. A
+  runtime that is not installed is greyed out with the reason. Install a runtime from your distribution or its vendor
+  ([Troubleshooting](troubleshooting.md#3d-video-does-not-start)).
+- **Graphics card.** Where the depth model runs. **The headset's card** (the default) shares it with the picture.
+  **A second card** runs the model on another dedicated graphics card in the computer (NVIDIA, AMD or Intel), which
+  leaves the headset's card to the picture: smoother with several windows open and with fast video. Only the small
+  copy of each picture and its depth go between the cards. A processor's own graphics is never used, because it is
+  slower than the headset's card. The runtime for the second card is chosen for it (TensorRT or ONNX Runtime on
+  NVIDIA, OpenVINO on Intel, ONNX Runtime on AMD); if it is not installed, the row says what is missing and the
+  headset's card is used. A card without a Vulkan driver cannot be told apart from a processor's own graphics, so the
+  row names the driver package to install (for example `vulkan-intel` for an Intel Arc card).
+- **Model.** Download a model here from its authors' release. Rift Home checks the file before using it. Each model
+  shows its size, licence and source, with Download (and Cancel while it downloads), Use and Delete buttons. The model
+  in use shows "In use". **Done** closes the sheet.
 
 | Model | Size | Licence | Notes |
 | --- | --- | --- | --- |
 | Distill Any Depth Base | 197 MB | MIT | Recommended: clean edges and good depth. |
-| Depth Anything V2 Small | 50 MB | Apache-2.0 | Small and fast; its depth can flicker a little between frames. |
+| Depth Anything V2 Small | 50 MB | Apache-2.0 | Small and fast, for slower graphics cards. |
 | Distill Any Depth Small | 101 MB | MIT | Small, with sharper edges than Depth Anything V2 Small. |
 | Depth Anything V2 Base | 195 MB | CC-BY-NC-4.0 | More detail than Small. Not for commercial use. |
 
 Models are stored in `~/.local/share/rift-home/models`, and TensorRT's prepared copies in `~/.cache/rift-home/video3d`.
+
+![Settings, 3D setup, on a computer with a second graphics card](images/settings-3d-setup.png)
 
 ### Lenses
 
 **Adjust** shows the lens test in the headset, as on the Rift's own setup: a green cross of fine lines in each eye,
 with the lens spacing under it. Move the headset up and down on your face until the horizontal lines are clear, then
 push in and shift the lens slider until the vertical lines are clear. Any button ends it (or it ends by itself after
-two minutes). RiftLinux 0.1.5 or later draws the cross straight onto the headset's pixels, as the Rift's own software
-does; with an older runtime Rift Home draws a coarser one.
+two minutes). RiftLinux draws the cross straight onto the headset's pixels, as the Rift's own software does.
 
 ### Older apps
 
@@ -199,7 +210,9 @@ Each row shows its default and your own buttons (**None** when it has none).
 - **A button belongs to one action.** Giving it to a second action moves it, and the page says from where.
 - **x** clears the row's buttons. **Reset** puts the row back to its default. **Reset all** does it for every row.
 
-[Controllers](controllers.md) lists the defaults, which buttons can be used and how two together work.
+The grips grab windows, so they work only together with another button. The right Oculus button is the headset's own
+menu. In game mode the controllers are a gamepad: hold ☰ to leave it. [Controllers](controllers.md) lists the
+defaults, which buttons can be used and how two together work.
 
 ## Power
 
@@ -211,6 +224,12 @@ Each row shows its default and your own buttons (**None** when it has none).
 | --- | --- |
 | Use my own app data | On (the default): apps you start now use your own settings and profiles (Firefox's bookmarks and logins, for example). Close the app on the desktop first, because two cannot share a profile. Off: apps use Rift Home's own settings, apart from your desktop's. Running apps keep what they started with. See [Apps](apps.md). |
 | Reopen my apps | On (the default): the apps you opened from Home that were still open when Rift Home ended open again when it starts. |
+
+### Headset
+
+| Option | What it does |
+| --- | --- |
+| Start Rift Home when you put on the headset | On: putting the headset on, or picking it up, starts Rift Home. RiftLinux starts it the way you started Rift Home this time, from the app menu or a source folder, with the same options. Off (RiftLinux's default): it starts SteamVR. While SteamVR is running, SteamVR keeps the headset and Rift Home is not started. If Rift Home was started because the headset was only picked up, it closes again after two minutes unless you put the headset on. When another app is set to start with the headset, the row names it. |
 
 ### Session
 
@@ -226,5 +245,6 @@ Each of these asks you to confirm first.
 
 ![Settings, About](images/settings-about.png)
 
-Shows the Rift Home version, the headset runtime (the RiftLinux package version, on systems where pacman knows it),
-the computer's name, the system, the kernel and the Qt version. Include these when you report a problem.
+Shows the Rift Home version, the headset runtime (the RiftLinux package version, on Arch, CachyOS, EndeavourOS and
+Manjaro), the computer's name, the system, the kernel and the Qt version. Include these when you report a problem; on
+other distributions, add the RiftLinux version from your package manager.

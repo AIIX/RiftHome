@@ -115,6 +115,33 @@ private Q_SLOTS:
         QCOMPARE(d[0].volume, 42);
         QVERIFY(!d[0].muted && d[1].muted && d[1].volume == 100);
     }
+
+    void autostartTarget()
+    {
+        using Kind = AutostartTarget::Kind;
+        QCOMPARE(parseAutostartTarget(QStringLiteral("target: steamvr\nPutting the headset on starts SteamVR.\n")).kind, Kind::SteamVr);
+        QCOMPARE(parseAutostartTarget(QStringLiteral("target: rift-home\n")).kind, Kind::RiftHome);
+        const AutostartTarget app = parseAutostartTarget(QStringLiteral("target: app /opt/src/Rift Home/scripts/rift-home-start.sh --experimental x\n..."));
+        QCOMPARE(app.kind, Kind::App);
+        QCOMPARE(app.app, QStringLiteral("/opt/src/Rift Home/scripts/rift-home-start.sh --experimental x"));
+        QCOMPARE(parseAutostartTarget(QStringLiteral("usage: riftlinux-setup autostart [-h]")).kind, Kind::Unknown); // too old
+        QCOMPARE(parseAutostartTarget(QString()).kind, Kind::Unknown);
+        // A command line's program, as a shell reads it.
+        QCOMPARE(commandProgram(QStringLiteral("  rift-home-start --a b")), QStringLiteral("rift-home-start"));
+        QCOMPARE(commandProgram(QStringLiteral("'/opt/src/Rift Home/scripts/rift-home-start.sh' --x")), QStringLiteral("/opt/src/Rift Home/scripts/rift-home-start.sh"));
+        QCOMPARE(commandProgram(QStringLiteral("/opt/src/Rift\\ Home/x.sh")), QStringLiteral("/opt/src/Rift Home/x.sh"));
+        QVERIFY(startsRiftHome(QStringLiteral("/opt/src/RiftHome/scripts/rift-home-start.sh --experimental x")));
+        QVERIFY(startsRiftHome(QStringLiteral("/usr/bin/rift-home-start")));
+        QVERIFY(!startsRiftHome(QStringLiteral("steam steam://rungameid/250820")));
+        // On: the installed starter alone is RiftLinux's "rift-home"; anything else that app's command line. Off: SteamVR.
+        const QStringList base{QStringLiteral("autostart"), QStringLiteral("target")};
+        QCOMPARE(autostartArguments(true, QStringLiteral("/usr/bin/rift-home-start")), base + QStringList{QStringLiteral("rift-home")});
+        QCOMPARE(autostartArguments(true, QString()), base + QStringList{QStringLiteral("rift-home")});
+        const QString tree = QStringLiteral("/opt/src/RiftHome/scripts/rift-home-start.sh --experimental x");
+        const QStringList treeArguments = base + QStringList{QStringLiteral("app"), tree};
+        QCOMPARE(autostartArguments(true, tree), treeArguments);
+        QCOMPARE(autostartArguments(false, QStringLiteral("/usr/bin/rift-home-start")), base + QStringList{QStringLiteral("steamvr")});
+    }
 };
 
 QTEST_GUILESS_MAIN(TestParse)

@@ -307,6 +307,18 @@ void MpvWatcher::resumePaused()
     }
 }
 
+void MpvWatcher::setFilm3d(qint64 pid, bool on)
+{
+    const QByteArray command = on ? QByteArray(R"({"command":["script-message","rift-home-3d","on"]})" "\n")
+                                  : QByteArray(R"({"command":["script-message","rift-home-3d","off"]})" "\n");
+    for (const auto &[fd, c] : m_connections) {
+        if (c->pid == pid && ::write(fd, command.constData(), size_t(command.size())) == command.size()) {
+            qCInfo(lcMpv).noquote() << QStringLiteral("mpv %1: shows a 3D film in 3D: %2").arg(pid).arg(on ? QStringLiteral("its controls and subtitles hidden")
+                                                                                                          : QStringLiteral("no longer, they show again"));
+        }
+    }
+}
+
 void MpvWatcher::readFrom(Connection &c)
 {
     char buffer[16384];

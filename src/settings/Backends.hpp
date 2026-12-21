@@ -288,6 +288,66 @@ private:
 };
 
 /*!
+ * What RiftLinux starts when the headset is put on or picked up: Rift Home, or SteamVR as it does by default
+ * (riftlinux-setup autostart target; RiftLinux 0.1.8 and newer). Rift Home goes in as it was started this time
+ * (RIFT_HOME_START_COMMAND from rift-home-start; a source tree's script, options with it): see autostartArguments().
+ */
+class Autostart : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+    Q_PROPERTY(bool available READ available NOTIFY changed)
+    Q_PROPERTY(bool riftHome READ riftHome NOTIFY changed)
+    Q_PROPERTY(QString otherApp READ otherApp NOTIFY changed)
+    Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(QString message READ message NOTIFY changed)
+
+public:
+    explicit Autostart(QObject *parent = nullptr);
+    bool loaded() const
+    {
+        return m_loaded;
+    }
+    //! riftlinux-setup knows "target" (an older one, or none: the switch is greyed out).
+    bool available() const
+    {
+        return m_available;
+    }
+    //! Rift Home starts when the headset is put on (RiftLinux's "rift-home", or an app that is rift-home-start).
+    bool riftHome() const
+    {
+        return m_riftHome;
+    }
+    //! Another app starts instead (its command line); empty for SteamVR or Rift Home.
+    QString otherApp() const
+    {
+        return m_otherApp;
+    }
+    bool busy() const
+    {
+        return m_busy;
+    }
+    QString message() const
+    {
+        return m_message;
+    }
+
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void setRiftHome(bool on);
+
+Q_SIGNALS:
+    void changed();
+
+private:
+    bool m_loaded = false;
+    bool m_available = false;
+    bool m_riftHome = false;
+    QString m_otherApp;
+    bool m_busy = false;
+    QString m_message;
+};
+
+/*!
  * Rift Home's own settings: `<state>/settings.json` (RIFT_HOME_STATE_DIR, given by Rift Home), which Rift Home watches
  * and applies at once. Other keys in the file are kept.
  */

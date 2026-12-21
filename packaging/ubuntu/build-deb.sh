@@ -78,7 +78,7 @@ LIBDEPS=$(sed -n 's/^shlibs:Depends=//p' "$W/shlibs.out")
 # What the programs start at run time: RiftLinux (its package is named riftlinux), Xwayland for X11 apps, dbus-run-session
 # (the session start commands), polkit (Settings' password prompt). The QML modules Settings loads are separate
 # packages on Debian, not libraries the programs link.
-DEPENDS="$LIBDEPS, riftlinux, xwayland, dbus-bin, polkitd, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-templates, qml6-module-qtquick-window"
+DEPENDS="$LIBDEPS, riftlinux (>= 0.1.8), xwayland, dbus-bin, polkitd, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-effects, qml6-module-qtquick-layouts, qml6-module-qtquick-templates, qml6-module-qtquick-window"
 
 mkdir -p "$P/DEBIAN"
 SIZE=$(du -sk "$P" | cut -f1)
@@ -97,8 +97,10 @@ Homepage: https://github.com/AIIX/RiftHome
 Description: VR desktop for the Oculus Rift CV1 on RiftLinux
  Rift Home is a VR desktop for the Oculus Rift CV1 on RiftLinux: a Wayland
  compositor that shows your Linux apps as windows in a room around you. It has
- a launcher, a dock with a keyboard, a Settings app, HDR video and web pages,
- and runs as a session from the login screen or on top of your desktop.
+ a launcher, a dock with a keyboard, a Settings app, a 4K cinema screen with
+ HDR, 3D films and 2D video in 3D, flat-screen games with the Touch controllers
+ as an Xbox controller, and WebXR in Chromium. It runs as a session from the
+ login screen or on top of your desktop.
 CTRL
 # The autostart file is in /etc: dpkg keeps changes made to it.
 echo /etc/xdg/autostart/rift-home-firefox-restore.desktop >"$P/DEBIAN/conffiles"

@@ -73,10 +73,22 @@ public:
         //! Video in 3D set up (Settings' 3D setup: the runtime available and its model downloaded): windows' menus offer
         //! 3D. Its runtime ("tensorrt", "onnxruntime") and its model's file.
         bool video3dReady = false;
+        //! Not set up: what is missing (Video3d::setupNeed's title) and what to do from the headset (its headset).
+        QString video3dNeed;
+        QString video3dNeedHow;
         QString video3dRuntime;
         QString video3dModel;
         float video3dStrength = 0.02f; //!< how deep a 2D video is made (Video3d::depthStrength: Settings' 3D setup)
         bool video3dRounder = false; //!< its look: rounder (Parallax::rounder), else classic (Settings' 3D setup)
+        //! The card its depth model runs on (Settings' 3D setup: the headset's, or a second dedicated one), its PCI
+        //! address (Vulkan's) and name; video3dRuntime is then the runtime that runs there.
+        QString video3dCardPci;
+        QString video3dCardName;
+        //! Where the headset's card (its PCI address, Vulkan's) is kept for the next start (GpuProfile::headsetCardFile),
+        //! and the card Rift Home renders on (GpuProfile's choice): the runtime's card, once known, kept there, and a
+        //! different one said so.
+        QString headsetCardFile;
+        QString renderCardPci;
         int settingsApp = -1; //!< the Settings app's index in apps: the dock's gear starts it, or brings its window in front
         //! The virtual keyboard shows by itself when an app focuses a text field (else only from the window menu).
         bool keyboardShowOnTextField = true;
@@ -160,10 +172,15 @@ public:
         float windowCurve = 0.5f;
         Spatial::ButtonMap buttons = Spatial::ButtonMap::defaults();
         bool video3dReady = false; //!< as Options'
+        QString video3dNeed; //!< as Options'
+        QString video3dNeedHow;
         QString video3dRuntime;
         QString video3dModel;
         float video3dStrength = 0.02f;
         bool video3dRounder = false;
+        QString video3dDevice; //!< settings' "video3d.device" (Video3d::depthCardId), resolved into the two below
+        QString video3dCardPci;
+        QString video3dCardName;
     };
     //! Safe from any thread: taken by the XR thread before its next frame.
     void applySettings(const LiveSettings &settings);

@@ -3,7 +3,8 @@
 import QtQuick
 import QtQuick.Controls
 
-// Display's 3D setup: the runtime (TensorRT on NVIDIA cards, ONNX Runtime on any) and the depth model, downloaded from
+// Display's 3D setup: the runtime (TensorRT on NVIDIA cards, OpenVINO on Intel's, ONNX Runtime on any), the graphics
+// card the model runs on, and the depth model, downloaded from
 // its makers' release; with what to know first, the cautions in amber. Once both are there, a window's menu offers 3D.
 Sheet {
     id: sheet
@@ -12,10 +13,32 @@ Sheet {
     message: "A depth model estimates how far each part of a window's 2D video is, and each eye gets its own picture. Real 3D films (side by side, top and bottom) are shown as they are."
     readonly property color amber: app.dark ? "#ffcc4d" : "#7a4f00"
     onAboutToShow: video3dSetup.refresh()
+    // What is still needed, kept above the list (the models are at its end, out of view until scrolled to).
+    Rectangle {
+        id: needsNote
+        visible: video3dSetup.needs.length > 0
+        width: parent.width - 20
+        height: visible ? needsText.height + 26 : 0
+        radius: 14
+        color: Qt.rgba(1, 0.72, 0.1, app.dark ? 0.16 : 0.2)
+        border.color: Qt.rgba(1, 0.72, 0.1, 0.65)
+        border.width: 2
+        Text {
+            id: needsText
+            x: 18
+            y: 13
+            width: parent.width - 36
+            textFormat: Text.StyledText
+            text: "<b>" + video3dSetup.needs + ".</b> " + video3dSetup.needsHow
+            color: sheet.amber
+            font.pixelSize: 22
+            wrapMode: Text.WordWrap
+        }
+    }
     Flickable {
         width: parent.width
-        // What the window leaves after the title, the text and Done (the window is 820 high).
-        height: Math.min(contentHeight, Math.max(300, (sheet.parent ? sheet.parent.height : 820) - 330))
+        // What the window leaves after the title, the text, what is still needed and Done (the window is 820 high).
+        height: Math.min(contentHeight, Math.max(300, (sheet.parent ? sheet.parent.height : 820) - 330 - (needsNote.visible ? needsNote.height + 20 : 0)))
         contentHeight: inner.height
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -109,7 +132,7 @@ Sheet {
                         id: runtimeRow
                         required property var modelData
                         required property int index
-                        readonly property bool inUse: riftSettings.video3d.runtime === modelData.id
+                        readonly property bool inUse: video3dSetup.runtimeInUse === modelData.id
                         label: modelData.name
                         labelColor: modelData.available ? app.text : app.subtext
                         detail: modelData.detail
@@ -121,6 +144,31 @@ Sheet {
                             primary: runtimeRow.inUse
                             enabled_: runtimeRow.modelData.available
                             onClicked: video3dSetup.setRuntime(runtimeRow.modelData.id)
+                        }
+                    }
+                }
+            }
+            Card {
+                width: inner.width
+                heading: "Graphics card"
+                Repeater {
+                    model: video3dSetup.cards
+                    delegate: SettingRow {
+                        id: cardRow
+                        required property var modelData
+                        required property int index
+                        readonly property bool inUse: (riftSettings.video3d.device || "headset") === modelData.id
+                        label: modelData.name
+                        labelColor: modelData.available ? app.text : app.subtext
+                        detail: modelData.detail
+                        detailColor: modelData.caution ? sheet.amber : app.subtext
+                        separator: index < video3dSetup.cards.length - 1
+                        PillButton {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: cardRow.inUse ? "In use" : "Use"
+                            primary: cardRow.inUse
+                            enabled_: cardRow.modelData.available
+                            onClicked: video3dSetup.setCard(cardRow.modelData.id)
                         }
                     }
                 }

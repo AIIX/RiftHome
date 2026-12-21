@@ -60,6 +60,18 @@ constexpr std::pair<float, float> eyeScale(Stereo mode, int pixelWidth, int pixe
     return {1.0f, 1.0f};
 }
 
+/*!
+ * How much larger than its pixels a window shows while a 3D film fills it (width, height). A full picture each eye
+ * (eyeScale below one): as wide and twice as high (side by side) or as high and twice as wide (top and bottom), each
+ * eye's picture filling it at the film's own shape, as large as the window was (at half its width, a 2.4:1 film side by
+ * side was a thin strip). A half picture each: as it is.
+ */
+constexpr std::pair<float, float> windowStretch(Stereo mode, int pixelWidth, int pixelHeight)
+{
+    const auto [sx, sy] = eyeScale(mode, pixelWidth, pixelHeight);
+    return sx < 1.0f || sy < 1.0f ? std::pair{2.0f * sx, 2.0f * sy} : std::pair{1.0f, 1.0f};
+}
+
 //! Its name, for the menu and the log.
 constexpr const char *stereoName(Stereo mode)
 {

@@ -19,10 +19,10 @@
 namespace RiftHome::Video3d
 {
 
-//! The picture's size for the model: its shape kept, the longer side 518 pixels, both sides multiples of 14 (the
-//! model's patches), the shorter at least 140.
-QSize modelInputSize(int width, int height);
+//! The picture's size for the model: its shape kept, the longer side @p longSide pixels (518, or less when the model
+//! cannot keep up: DepthWorker), both sides multiples of 14 (the model's patches), the shorter at least 140.
 constexpr int kModelLongSide = 518;
+QSize modelInputSize(int width, int height, int longSide = kModelLongSide);
 constexpr int kModelShortSideMin = 140;
 
 /*!
@@ -37,11 +37,13 @@ public:
     virtual ~DepthRunner() = default;
 
     /*!
-     * @p runtime with the model at @p modelPath. TensorRT builds an engine for this card the first time (about a minute)
-     * and keeps it in @p cacheDir for the next times. Slow: never on the frame loop. Null (and why in @p error) when it
-     * cannot.
+     * @p runtime with the model at @p modelPath, on the graphics card at PCI address @p cardPci (GpuDevice::pci, Vulkan's;
+     * empty: the runtime's first card). TensorRT builds an engine for the card the first time (about a minute) and
+     * keeps it in @p cacheDir for the next times (OpenVINO its compiled model). Slow: never on the frame loop. Null
+     * (and why in @p error) when it cannot.
      */
-    static std::unique_ptr<DepthRunner> create(Runtime runtime, const QString &modelPath, const QString &cacheDir, QString *error);
+    static std::unique_ptr<DepthRunner> create(Runtime runtime, const QString &modelPath, const QString &cacheDir, const QString &cardPci,
+                                               QString *error);
 
     /*!
      * The model on @p planes (prepareInput's, @p size: modelInputSize's): @p depth, @p size, the model's relative
@@ -58,7 +60,15 @@ public:
     }
 };
 
-std::unique_ptr<DepthRunner> createOnnxRuntimeRunner(const QString &modelPath, QString *error);
-std::unique_ptr<DepthRunner> createTensorRtRunner(const QString &modelPath, const QString &cacheDir, QString *error);
+std::unique_ptr<DepthRunner> createOnnxRuntimeRunner(const QString &modelPath, const QString &cardPci, QString *error);
+std::unique_ptr<DepthRunner> createTensorRtRunner(const QString &modelPath, const QString &cacheDir, const QString &cardPci, QString *error);
+std::unique_ptr<DepthRunner> createOpenVinoRunner(const QString &modelPath, const QString &cacheDir, const QString &cardPci, QString *error);
+//! The card at PCI address @p pci in CUDA's own device list (its order: the fastest first), and in HIP's (AMD's); empty:
+//! 0; not found (or the library not there): -1.
+int cudaOrdinal(const QString &pci);
+int hipOrdinal(const QString &pci);
+//! CUDA's card @p ordinal waits for its work asleep (CU_CTX_SCHED_BLOCKING_SYNC), not spinning a CPU core: before its
+//! context starts (ONNX Runtime's CUDA provider uses the card's primary context).
+void cudaBlockingSync(int ordinal);
 
 } // namespace RiftHome::Video3d

@@ -1083,6 +1083,12 @@ private Q_SLOTS:
         QCOMPARE(eyeScale(Stereo::SideBySide, 1920, 1080), (std::pair{1.0f, 1.0f}));
         QCOMPARE(eyeScale(Stereo::SideBySide, 1920, 803), (std::pair{1.0f, 1.0f})); // a scope film, half each
         QCOMPARE(eyeScale(Stereo::SideBySide, 3840, 1080), (std::pair{0.5f, 1.0f}));
+        // A film that fills its window, a full picture each eye: as wide and twice as high (side by side), as high and
+        // twice as wide (top and bottom); a half picture each: as it is.
+        QCOMPARE(windowStretch(Stereo::SideBySide, 1920, 400), (std::pair{1.0f, 2.0f}));
+        QCOMPARE(windowStretch(Stereo::TopBottom, 1920, 2160), (std::pair{2.0f, 1.0f}));
+        QCOMPARE(windowStretch(Stereo::SideBySide, 1920, 1080), (std::pair{1.0f, 1.0f}));
+        QCOMPARE(windowStretch(Stereo::Off, 3840, 800), (std::pair{1.0f, 1.0f}));
         QCOMPARE(eyeScale(Stereo::SideBySide, 2880, 1080), (std::pair{0.5f, 1.0f})); // 4:3, full each
         QCOMPARE(eyeScale(Stereo::TopBottom, 1920, 1080), (std::pair{1.0f, 1.0f}));
         QCOMPARE(eyeScale(Stereo::TopBottom, 1920, 2160), (std::pair{1.0f, 0.5f}));
@@ -1102,6 +1108,22 @@ private Q_SLOTS:
         QVERIFY(!layout.toggleVideo3d(1));
         QCOMPARE(layout.windows().at(1).stereo, Stereo::Off); // off: forgotten
         QVERIFY(!layout.toggleVideo3d(9)); // no such window
+        // A full side-by-side film filling its window: twice as high while it shows in 3D, as it was after.
+        layout.sync({{1, "mpv", 1920, 400}, {2, "firefox", 1000, 700}}, headAt());
+        const SpatialWindow &film = layout.windows().at(1);
+        const float width = layout.widthMeters(film);
+        const float height = layout.heightMeters(film);
+        QVERIFY(layout.toggleVideo3d(1));
+        layout.setStereo(1, Stereo::SideBySide);
+        layout.setStretch(1, 1.0f, 2.0f);
+        QCOMPARE(layout.widthMeters(film), width);
+        QCOMPARE(layout.heightMeters(film), 2.0f * height);
+        QCOMPARE(layout.unscaledWidth(film) * film.scale, width);
+        layout.setStereo(1, Stereo::Off);
+        QCOMPARE(layout.heightMeters(film), height);
+        layout.setStretch(1, 2.0f, 1.0f);
+        QVERIFY(!layout.toggleVideo3d(1)); // off: its own size again
+        QCOMPARE(layout.widthMeters(film), width);
     }
 
     void theLiveViewHasADockButtonAndAnActionOnlyWithALiveSource()

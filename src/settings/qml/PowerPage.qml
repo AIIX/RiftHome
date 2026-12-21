@@ -10,6 +10,9 @@ SettingsPage {
     property string question
     property string explanation
 
+    // What starts with the headset may have been changed elsewhere (riftlinux-setup, RiftLinux's own settings).
+    onVisibleChanged: if (visible) autostart.refresh()
+
     function ask(a, q, e) {
         page.action = a
         page.question = q
@@ -38,6 +41,28 @@ SettingsPage {
                 checked: riftSettings.reopenApps
                 anchors.verticalCenter: parent.verticalCenter
                 onToggled: on => riftSettings.reopenApps = on
+            }
+        }
+    }
+
+    Card {
+        heading: "Headset"
+        SettingRow {
+            // RiftLinux starts SteamVR by default when the headset is put on or picked up; this starts Rift Home instead.
+            label: "Start Rift Home when you put on the headset"
+            detail: !autostart.loaded ? ""
+                  : !autostart.available ? "Needs RiftLinux 0.1.8 or newer. Until then, putting the headset on starts SteamVR."
+                  : autostart.busy ? "Changing it now."
+                  : autostart.message !== "" ? autostart.message
+                  : autostart.riftHome ? "Putting the headset on, or picking it up, starts Rift Home. While SteamVR is running, SteamVR keeps the headset."
+                  : autostart.otherApp !== "" ? "Putting the headset on starts another app now: " + autostart.otherApp
+                  : "Putting the headset on starts SteamVR, as RiftLinux does by default."
+            separator: false
+            Toggle {
+                checked: autostart.riftHome
+                enabled: autostart.available && !autostart.busy
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: on => autostart.setRiftHome(on)
             }
         }
     }

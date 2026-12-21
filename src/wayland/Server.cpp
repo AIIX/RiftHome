@@ -973,6 +973,23 @@ QString Server::x11Display() const
     return m_xwayland && m_xwayland->display_name ? QString::fromLatin1(m_xwayland->display_name) : QString();
 }
 
+qint64 Server::windowPid(int windowId) const
+{
+    for (Window *window : std::as_const(m_windows)) {
+        if (window->id() != windowId || !window->isMapped()) {
+            continue;
+        }
+        pid_t pid = 0;
+        if (window->xsurface()) {
+            pid = window->xsurface()->pid;
+        } else if (wlr_surface *surface = window->surface()) {
+            wl_client_get_credentials(wl_resource_get_client(surface->resource), &pid, nullptr, nullptr);
+        }
+        return pid;
+    }
+    return 0;
+}
+
 void Server::holdFrames(bool hold)
 {
     if (hold != m_framesHeld) {

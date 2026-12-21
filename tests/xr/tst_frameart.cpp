@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 // SPDX-License-Identifier: Apache-2.0
+#include "spatial/NotificationPanel.hpp"
 #include "spatial/WindowFrame.hpp"
 #include "xr/FrameArt.hpp"
 
 #include <QtTest>
 
 #include <cmath>
+#include <optional>
 
 using namespace RiftHome::Xr;
 
@@ -206,6 +208,71 @@ private Q_SLOTS:
             };
             QVERIFY2(apart(inkLocked, backLocked), "the closed shackle's leg reaches the body");
             QVERIFY2(!apart(inkOpen, backOpen), "the open shackle's leg stops above the body");
+        }
+    }
+    //! Rift Home's own message: its whole text shown, wrapped. A short one about a notification card's size; a long one
+    //! (the 3D button's when no depth model is in use) a taller card, its picture as tall as hintCardHeight says, with ink
+    //! in its lower part (the text's last lines, not cut to one).
+    void hintCardShowsItsWholeText()
+    {
+        using RiftHome::Spatial::NotificationLayout;
+        const FrameArt::NotificationArt brief{QStringLiteral("Rift Home"), QStringLiteral("3D off"), QStringLiteral("The window as it is."), QImage(), false, {}};
+        const FrameArt::NotificationArt full{QStringLiteral("Rift Home"), QStringLiteral("Choose a depth model for 3D"),
+                                             QStringLiteral("This video is 2D. It is made 3D once a depth model is in use: Settings, Display & "
+                                                            "Room, 3D setup, then Use on a downloaded model."),
+                                             QImage(), false, {}};
+        for (const FrameArt::Theme theme : {FrameArt::Theme::Dark, FrameArt::Theme::Light}) {
+            const QImage small = FrameArt::hintCard(brief, 0, theme);
+            QCOMPARE(small.width(), int(std::lround(NotificationLayout::kCardWidth * FrameArt::kPixelsPerUnit)));
+            QVERIFY(small.height() >= int(std::lround(NotificationLayout::kCardHeight * FrameArt::kPixelsPerUnit)));
+            QCOMPARE(FrameArt::hintCardHeight(brief), float(small.height()) / FrameArt::kPixelsPerUnit);
+            const QImage tall = FrameArt::hintCard(full, 0, theme);
+            QCOMPARE(tall.width(), small.width());
+            QVERIFY2(tall.height() >= small.height() + 40, "the long text wraps onto more lines");
+            QCOMPARE(FrameArt::hintCardHeight(full), float(tall.height()) / FrameArt::kPixelsPerUnit);
+            // The card's lower third: text there (pixels far from the glass behind them).
+            const QColor glass = tall.pixelColor(tall.width() / 2, tall.height() - 6);
+            int ink = 0;
+            for (int y = tall.height() * 2 / 3; y < tall.height() - 12; ++y) {
+                for (int x = 30; x < tall.width() / 2; ++x) {
+                    const QColor c = tall.pixelColor(x, y);
+                    ink += std::abs(c.red() - glass.red()) + std::abs(c.green() - glass.green()) + std::abs(c.blue() - glass.blue()) > 120;
+                }
+            }
+            QVERIFY2(ink > 200, "the text's last line is drawn");
+        }
+    }
+    //! The curvature slider's row in a window's top strip (padlock, track, knob, flat dot) as the head moves a little: with
+    //! the window flat (the knob at the track's left end) and wide enough for the slider's full length, the picture is the
+    //! same at every step of a twentieth of a millimetre over 10 cm (its knob shook a grid step either way with the head's
+    //! smallest movements: its left edge was half a step from the track's); bent a third, the same. (The resize button
+    //! follows the window's corner, so it steps along by itself.)
+    void flatSliderStripStaysStill()
+    {
+        using RiftHome::Spatial::FrameLayout;
+        using Kind = FrameArt::StripPart::Kind;
+        for (const float curvature : {0.0f, 0.3f}) {
+            std::optional<FrameArt::Strip> first;
+            int knobFromTrack = 0;
+            for (int i = 0; i < 2000; ++i) {
+                const FrameLayout f = FrameLayout::compute(1.2f, 0.675f, 0.02f, 1.6f + float(i) * 0.00005f);
+                const float knob = FrameLayout::kKnob * f.unit;
+                const auto [strip, place] = FrameArt::frameStrip({{Kind::LockDot, f.lock, true, FrameArt::State::Shown, 0},
+                                                                  {Kind::Bar, f.curve, true, FrameArt::State::Shown, 0},
+                                                                  {Kind::Knob, {f.knobX(curvature), f.curve.y, knob, knob}, true, FrameArt::State::Shown, 0},
+                                                                  {Kind::FlatDot, f.resetCurve, true, FrameArt::State::Shown, 0}},
+                                                                 f.unit);
+                QCOMPARE(int(strip.parts.size()), 4);
+                if (!first) {
+                    first = strip;
+                    knobFromTrack = strip.parts[2].box.center().x() - strip.parts[1].box.left();
+                } else if (strip != *first) {
+                    QFAIL(qPrintable(QStringLiteral("curvature %1: the strip changed at %2 m").arg(curvature).arg(1.6f + float(i) * 0.00005f)));
+                }
+            }
+            if (curvature == 0.0f) {
+                QVERIFY2(std::abs(knobFromTrack) <= 1, "flat: the knob's centre on the track's left end");
+            }
         }
     }
 };

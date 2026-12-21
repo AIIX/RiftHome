@@ -1,14 +1,22 @@
 #version 450
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 // SPDX-License-Identifier: Apache-2.0
-// A window's 3D (Video3d): one eye's picture of a 2D window, from a picture it showed and the shift between the eyes its
-// depth gives (Video3d::Parallax: a share of the picture's width; at the depth's size, enlarged here bilinearly). Each
-// eye takes half of it, one each way: its pixel's colour that far along its row, between the two pixels there (the
-// values as they are: sRGB, PQ or linear alike).
-// OUTPUT_FLOAT: 16-bit float images, else 8-bit ones.
-
+// A window's 3D (Video3d): one eye's picture of a 2D window, from a picture it showed (at its full size) and the shift
+// between the eyes its depth gives (Video3d::Parallax: a share of the picture's width, at the depth's size). Each eye
+// takes half of it, one each way. Made by forward warping, as depth-based renderers do: every pixel of the picture goes
+// where its own depth sends it (mode 0, "scatter": into this eye's keys, the nearest one winning where two land on the
+// same place), then each pixel of the eye takes the picture's colour of the one that won there (mode 1, "resolve").
+// Where none landed (what a near thing uncovers), the eye takes what is behind it: the colour of the picture just past
+// the farther of the pixels either side, the rows around it averaged (a soft band of what is behind, as one eye alone
+// sees it; never the near thing's own columns there, which copied its edge again, nor the picture mirrored, which made
+// every row's mirror a little different: zigzags).
+// The depth is enlarged to the picture's pixels guided by the picture itself (joint bilateral upsampling, mode 2 makes
+// the guide: each depth pixel's mean colour): a depth edge lies on the picture's edge, not across the depth's blocks,
+// so nothing behind a near thing moves with it and nothing of it is left behind.
+// Colours between pixels: Catmull-Rom along the row (the shift is along rows), kept between the two nearest pixels (no
+// rings): hair and text as sharp in one eye as in the other, whatever part of a pixel each is shifted by.
+// The values as they are: sRGB, PQ or linear alike. OUTPUT_FLOAT: 16-bit float images, else 8-bit ones.
 layout(local_size_x = 16, local_size_y = 16) in;
-
 #ifdef OUTPUT_FLOAT
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D picture;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D eye;
@@ -19,13 +27,65 @@ layout(set = 0, binding = 1, rgba8) uniform writeonly image2D eye;
 layout(set = 0, binding = 2, std430) readonly buffer Shift {
     float shift[]; // shiftSize, rows packed
 } s;
-
+// This eye's keys, the picture's size: 0 none, else the nearness of the pixel that landed here (16 bits, larger nearer)
+// and its column in the picture (16 bits). Cleared to 0 before the scatter.
+layout(set = 0, binding = 3, std430) buffer Keys {
+    uint key[];
+} k;
+// The guide (mode 2 writes it, the others read it): each depth pixel's mean colour in the picture, shiftSize.
+layout(set = 0, binding = 4, std430) buffer Guide {
+    vec4 colour[];
+} g;
+// Diagnostics (debug on, for a recording): for each picture pixel in debugRect what the scatter did (its shift, how it
+// was enlarged: 0 outside the film, 1 bilinear, 2 guided, 3 guided but no weight left, so bilinear; the guided weight;
+// where it landed), then for each eye pixel in debugRect what the resolve did (0 a pixel landed, 1 a crack stretched,
+// 2 a gap filled from behind, 3 nothing to fill from; the winner's column and nearness; the picture column sampled).
+// Nothing else reads it: the eyes are the same with it on or off.
+layout(set = 0, binding = 5, std430) buffer Debug {
+    vec4 d[];
+} dbg;
 layout(push_constant) uniform Params {
     ivec2 pictureSize; // the picture in the image (its top-left part)
     ivec2 copySize; // what is written: the picture, and the column and row repeating its edge beyond it
     ivec2 shiftSize;
     float share; // of the shift, this eye's: -0.5 the left eye (its colours from the right), 0.5 the right eye
+    int mode; // 0 scatter (a thread a picture pixel), 1 resolve (a thread an eye pixel), 2 guide (a thread a depth pixel)
+    ivec4 film; // the film's box in the depth's pixels (left, top, right, bottom, inclusive): no shift outside it
+    ivec4 view; // the picture as a part of a larger one (a recording's crop): its origin in it, the larger one's size;
+                // width 0: the picture is all of it
+    int debug; // diagnostics into Debug (0: none)
+    ivec4 debugRect; // where (x, y, width, height in this picture's pixels)
 } p;
+
+// The whole picture's size (a crop's: the larger one's) and this picture's place in it.
+ivec2 fullSize()
+{
+    return p.view.z > 0 ? p.view.zw : p.pictureSize;
+}
+ivec2 origin()
+{
+    return p.view.z > 0 ? p.view.xy : ivec2(0);
+}
+// The diagnostics' index of a pixel at @p at (-1: not in debugRect); the resolve's part comes after the scatter's.
+int debugIndex(ivec2 at, int part)
+{
+    const ivec2 q = at - p.debugRect.xy;
+    if (p.debug == 0 || q.x < 0 || q.y < 0 || q.x >= p.debugRect.z || q.y >= p.debugRect.w) {
+        return -1;
+    }
+    return part * p.debugRect.z * p.debugRect.w + q.y * p.debugRect.z + q.x;
+}
+
+const int kHoleReach = 96; // pixels searched either side of a hole for what is behind it
+const int kStretch = 2; // a gap this wide or less between two pixels that landed: the picture stretched (a thin thing's own
+                        // pixels a part of a pixel apart in depth), filled from both; wider, what a near thing uncovers
+const float kSpatialSigma = 0.6; // the guided enlargement's reach, in depth pixels
+const float kColourSigma = 0.1; // and how alike two colours must be to share a depth (the values as they are, 0..1)
+
+vec4 pixel(int x, int y)
+{
+    return imageLoad(picture, ivec2(clamp(x, 0, p.pictureSize.x - 1), clamp(y, 0, p.pictureSize.y - 1)));
+}
 
 float shiftAt(ivec2 c)
 {
@@ -33,23 +93,214 @@ float shiftAt(ivec2 c)
     return s.shift[q.y * p.shiftSize.x + q.x];
 }
 
+// The shift at a picture pixel of colour `colour`. Where the depth around is smooth (inside a thing, or along a slope):
+// bilinearly, as plain enlarging does (every pixel of a thing its neighbours' depth: no gap opens inside it). Where it
+// steps (a thing's edge, over less than a depth pixel): the depth's pixels around, each as near as it is and as alike as
+// its mean colour is to this pixel's (joint bilateral upsampling): the edge on the picture's own. None alike: bilinearly.
+float pixelShift(ivec2 at, out int how, out float weight)
+{
+    how = 0;
+    weight = 0.0;
+    const vec2 d = (vec2(at + origin()) + 0.5) / vec2(fullSize()) * vec2(p.shiftSize) - 0.5;
+    const ivec2 centre = ivec2(floor(d + 0.5));
+    // Outside the film (its black bars, subtitles in them): none, whatever colour (a white letter is not the sky).
+    if (centre.x < p.film.x || centre.y < p.film.y || centre.x > p.film.z || centre.y > p.film.w) {
+        return 0.0;
+    }
+    float values[9];
+    float low = 1e9;
+    float high = -1e9;
+    for (int i = 0; i < 9; ++i) {
+        const ivec2 q = clamp(centre + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), p.shiftSize - 1);
+        values[i] = s.shift[q.y * p.shiftSize.x + q.x];
+        low = min(low, values[i]);
+        high = max(high, values[i]);
+    }
+    const ivec2 d0 = ivec2(floor(d));
+    const vec2 t = d - vec2(d0);
+    const float bilinear = mix(mix(shiftAt(d0), shiftAt(d0 + ivec2(1, 0)), t.x), mix(shiftAt(d0 + ivec2(0, 1)), shiftAt(d0 + ivec2(1, 1)), t.x), t.y);
+    // The depth's pixels around moving this eye's picture apart by more than half a pixel: an edge.
+    if ((high - low) * float(fullSize().x) * abs(p.share) <= 0.5) {
+        how = 1;
+        return bilinear;
+    }
+    // This pixel's colour for the guide: its 3 x 3 pixels' mean, so a thing's texture does not flip its edge pixel by
+    // pixel (read only here, at edges: most of a picture is not).
+    vec3 colour = vec3(0.0);
+    for (int i = 0; i < 9; ++i) {
+        colour += pixel(at.x + i % 3 - 1, at.y + i / 3 - 1).rgb;
+    }
+    colour /= 9.0;
+    float sum = 0.0;
+    float weights = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        const ivec2 o = centre + ivec2(i % 3 - 1, i / 3 - 1);
+        const ivec2 q = clamp(o, ivec2(0), p.shiftSize - 1);
+        const vec2 apart = vec2(o) - d;
+        const vec3 unlike = colour - g.colour[q.y * p.shiftSize.x + q.x].rgb;
+        const float w = exp(-dot(apart, apart) / (2.0 * kSpatialSigma * kSpatialSigma)
+                            - dot(unlike, unlike) / (2.0 * kColourSigma * kColourSigma));
+        sum += w * values[i];
+        weights += w;
+    }
+    weight = weights;
+    how = weights > 1e-5 ? 2 : 3;
+    return weights > 1e-5 ? sum / weights : bilinear;
+}
+
+// A shift's place in the depth order (nearer things shift less: Parallax), 1..65535, and the shift again from it (to a
+// 65534th of 0.2 of the picture's width: a hundredth of a pixel of a 4K picture).
+uint nearness(float shift)
+{
+    return uint(clamp((0.1 - shift) / 0.2, 0.0, 1.0) * 65534.0 + 0.5) + 1u;
+}
+float shiftOf(uint near)
+{
+    return 0.1 - float(near - 1u) / 65534.0 * 0.2;
+}
+
+// The picture's colour at column x of row y: Catmull-Rom over the four pixels around it, kept between the two nearest
+// (no ring beside an edge).
+vec4 colourAt(float x, int y)
+{
+    const int x1 = int(floor(x));
+    const float t = x - float(x1);
+    const vec4 a = pixel(x1 - 1, y);
+    const vec4 b = pixel(x1, y);
+    const vec4 c = pixel(x1 + 1, y);
+    const vec4 d = pixel(x1 + 2, y);
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    const vec4 value = 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * (b - c) + d - a) * t3);
+    return clamp(value, min(b, c), max(b, c));
+}
+
 void main()
 {
     const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (p.mode == 2) {
+        // The guide: this depth pixel's mean colour over the picture's pixels it covers (4 x 4 of them, spread evenly).
+        if (c.x >= p.shiftSize.x || c.y >= p.shiftSize.y) {
+            return;
+        }
+        const vec2 cover = vec2(fullSize()) / vec2(p.shiftSize);
+        vec3 sum = vec3(0.0);
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                const ivec2 at = ivec2((vec2(c) + (vec2(i, j) + 0.5) / 4.0) * cover) - origin();
+                sum += pixel(at.x, at.y).rgb;
+            }
+        }
+        g.colour[c.y * p.shiftSize.x + c.x] = vec4(sum / 16.0, 1.0);
+        return;
+    }
+    if (p.mode == 0) {
+        if (c.x >= p.pictureSize.x || c.y >= p.pictureSize.y) {
+            return;
+        }
+        // Where this pixel lands: the two eye pixels it covers (none left between two neighbours a pixel apart).
+        int how;
+        float weight;
+        const float shift = pixelShift(c, how, weight);
+        // Where it lands, worked out in the whole picture's columns (a crop's replay does the same arithmetic as the
+        // whole: a float's rounding depends on the column's size), then in this picture's.
+        const float x = float(c.x + origin().x) + p.share * shift * float(fullSize().x);
+        const int di = debugIndex(c, 0);
+        if (di >= 0) {
+            dbg.d[di] = vec4(shift, float(how), weight, x);
+        }
+        // The one eye column whose centre this pixel covers (it spans [x, x + 1)): a nearer pixel no longer takes a
+        // column it barely touches (its colour came from beyond its edge, and the other eye's gap narrowed to a crack).
+        // Between pixels moved apart, the crack stretch below fills from both sides' own positions.
+        const int t = int(floor(x + 0.5)) - origin().x;
+        const uint value = (nearness(shift) << 16) | uint(c.x);
+        const int row = c.y * p.pictureSize.x;
+        if (t >= 0 && t < p.pictureSize.x) {
+            atomicMax(k.key[row + t], value);
+        }
+        return;
+    }
     if (c.x >= p.copySize.x || c.y >= p.copySize.y) {
         return;
     }
     const ivec2 at = min(c, p.pictureSize - 1); // the edge's column and row: the edge's pixels again
-    // The shift here: the depth's pixels around this one's centre, bilinearly (it changes smoothly: Parallax).
-    const vec2 d = (vec2(at) + 0.5) / vec2(p.pictureSize) * vec2(p.shiftSize) - 0.5;
-    const ivec2 d0 = ivec2(floor(d));
-    const vec2 t = d - vec2(d0);
-    const float shift = mix(mix(shiftAt(d0), shiftAt(d0 + ivec2(1, 0)), t.x), mix(shiftAt(d0 + ivec2(0, 1)), shiftAt(d0 + ivec2(1, 1)), t.x), t.y);
-    // Its colour: that far left along its row, between the two pixels there.
-    const float x = float(at.x) - p.share * shift * float(p.pictureSize.x);
-    const int x0 = int(floor(x));
-    const float tx = x - float(x0);
-    const vec4 a = imageLoad(picture, ivec2(clamp(x0, 0, p.pictureSize.x - 1), at.y));
-    const vec4 b = imageLoad(picture, ivec2(clamp(x0 + 1, 0, p.pictureSize.x - 1), at.y));
-    imageStore(eye, c, mix(a, b, tx));
+    const int row = at.y * p.pictureSize.x;
+    const float width = float(fullSize().x);
+    const uint value = k.key[row + at.x];
+    const int di = c == at ? debugIndex(c, 1) : -1; // (the copy's edge column and row repeat the edge's: not again)
+    if (value != 0u) {
+        // The pixel that landed here, at its own shift: the picture's colour at the column this eye pixel shows.
+        const float from = float(at.x + origin().x) - p.share * shiftOf(value >> 16) * width; // (the whole picture's column)
+        if (di >= 0) {
+            dbg.d[di] = vec4(0.0, float(value & 0xffffu), float(value >> 16), from);
+        }
+        imageStore(eye, c, colourAt(from - float(origin().x), at.y));
+        return;
+    }
+    // A crack of a pixel or two between two that landed (a thin thing's pixels, or a slope, a little apart): the picture
+    // stretched over it, its columns between theirs. (Filled from what is behind, a thin thing showed stripes of it.)
+    {
+        int leftAt = at.x - 1;
+        while (leftAt >= 0 && at.x - leftAt <= kStretch && k.key[row + leftAt] == 0u) {
+            --leftAt;
+        }
+        int rightAt = at.x + 1;
+        while (rightAt < p.pictureSize.x && rightAt - at.x <= kStretch && k.key[row + rightAt] == 0u) {
+            ++rightAt;
+        }
+        if (leftAt >= 0 && rightAt < p.pictureSize.x && rightAt - leftAt - 1 <= kStretch && k.key[row + leftAt] != 0u && k.key[row + rightAt] != 0u && (k.key[row + rightAt] & 65535u) == (k.key[row + leftAt] & 65535u) + 1u) {
+            const float from = float(leftAt + origin().x) - p.share * shiftOf(k.key[row + leftAt] >> 16) * width;
+            const float to = float(rightAt + origin().x) - p.share * shiftOf(k.key[row + rightAt] >> 16) * width;
+            const float sampled = mix(from, to, float(at.x - leftAt) / float(rightAt - leftAt));
+            if (di >= 0) {
+                dbg.d[di] = vec4(1.0, float(rightAt - leftAt - 1), 0.0, sampled);
+            }
+            imageStore(eye, c, colourAt(sampled - float(origin().x), at.y));
+            return;
+        }
+    }
+    // None landed: in this row and the two above and below, the nearest pixels either side that one did; the farther of
+    // each pair (smaller nearness) is what is behind the gap there, and its colour just past it, away from the gap (3 of
+    // its pixels), the rows weighted 1 2 3 2 1.
+    vec4 sum = vec4(0.0);
+    float weights = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        const int y = at.y + dy;
+        if (y < 0 || y >= p.pictureSize.y) {
+            continue;
+        }
+        const int base = y * p.pictureSize.x;
+        if (dy != 0 && k.key[base + at.x] != 0u) {
+            continue; // no gap in that row here
+        }
+        uint left = 0u;
+        uint right = 0u;
+        int leftAt = at.x;
+        int rightAt = at.x;
+        for (int r = 1; r <= kHoleReach && (left == 0u || right == 0u); ++r) {
+            if (left == 0u && at.x - r >= 0) {
+                left = k.key[base + at.x - r];
+                leftAt = at.x - r;
+            }
+            if (right == 0u && at.x + r < p.pictureSize.x) {
+                right = k.key[base + at.x + r];
+                rightAt = at.x + r;
+            }
+        }
+        if (left == 0u && right == 0u) {
+            continue;
+        }
+        const bool behindLeft = right == 0u || (left != 0u && (left >> 16) <= (right >> 16));
+        const int from = int((behindLeft ? left : right) & 0xffffu);
+        const int away = behindLeft ? -1 : 1; // the gap right of it: what is behind continues to its left
+        const float w = float(3 - abs(dy));
+        for (int i = 0; i < 3; ++i) {
+            sum += w * pixel(from + away * i, y);
+        }
+        weights += 3.0 * w;
+    }
+    if (di >= 0) {
+        dbg.d[di] = vec4(weights > 0.0 ? 2.0 : 3.0, 0.0, 0.0, -1.0);
+    }
+    imageStore(eye, c, weights > 0.0 ? sum / weights : pixel(at.x, at.y));
 }

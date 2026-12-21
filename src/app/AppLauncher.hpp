@@ -117,6 +117,17 @@ private:
     bool m_scalePerSurface = false;
     //! VR apps (RiftLinux's runtime): a runtime file that also works inside Steam's container, and xrizer.
     void prepareVrApps();
+
+public:
+    //! xrizer's @p folder as a game in Steam's container sees it: the host's /usr under /run/host, anything else as is.
+    static QString xrizerSeenAs(const QString &folder);
+    //! The paths file apps get (VR_PATHREG_OVERRIDE) once xrizer is found; empty: not (yet).
+    QString xrizerPaths() const
+    {
+        return m_xrizerPaths;
+    }
+
+private:
     void writeFontConfig();
     /*!
      * Firefox about to start with @p command (with the launch's @p env): its profile (named, the default, or one made as
@@ -148,6 +159,9 @@ private:
     QString m_runtimeCopy; //!< its copy beside m_sharedRuntimeJson
     QString m_sharedRuntimeJson; //!< RiftLinux's OpenXR runtime as apps in Steam's container find it too; empty: as given
     QString m_xrizer; //!< xrizer's folder (Proton's VR start on RiftLinux's runtime instead of SteamVR); empty: none
+    QString m_xrizerPaths; //!< OpenVR's paths file naming it (VR_PATHREG_OVERRIDE), in Rift Home's folder
+    //! xrizer in @p folder (its bin/linux64/vrclient.so there): the paths file written beside the runtime file in @p dir.
+    bool useXrizer(const QString &folder, const QString &dir);
     QString m_x11Display;
     QString m_fontConfig; //!< FONTCONFIG_FILE for the apps: grayscale antialiasing (empty: not written)
     int m_count = 0;

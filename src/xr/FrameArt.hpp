@@ -5,8 +5,14 @@
 #include <QColor>
 #include <QImage>
 #include <QList>
+#include <QRect>
 #include <QString>
 #include <QStringList>
+
+#include <utility>
+#include <vector>
+
+#include "spatial/WindowFrame.hpp"
 
 namespace RiftHome::Spatial
 {
@@ -81,6 +87,47 @@ QImage resizeDot(State state, Theme theme);
 QImage lockDot(bool locked, State state, Theme theme);
 //! The L-shaped scale handle around a rounded corner of @p cornerRadius frame units.
 QImage scaleCorner(float cornerRadius, State state, Theme theme);
+//! One of a window frame's controls in a Strip: drawn as its own function draws it, into its box.
+struct StripPart {
+    enum class Kind {
+        Bar,
+        VerticalBar,
+        ResetDot,
+        FlatDot,
+        Knob,
+        ResizeDot,
+        LockDot,
+        ScaleCorner,
+    };
+    Kind kind = Kind::Bar;
+    State state = State::Shown;
+    int value = 0; //!< LockDot: locked (1); ScaleCorner: the corner's radius in thousandths of a unit
+    QRect box; //!< in the strip's picture, pixels (a bar's length is its box's)
+    bool operator==(const StripPart &) const = default;
+};
+//! Several of a window frame's controls in one picture: one layer for the runtime instead of one each.
+struct Strip {
+    QSize size;
+    std::vector<StripPart> parts;
+    bool operator==(const Strip &) const = default;
+};
+QImage strip(const Strip &controls, Theme theme);
+//! A control's place in a frame strip: there whether it shows or not, so the strip keeps its place while one comes or goes.
+struct StripSlot {
+    StripPart::Kind kind;
+    Spatial::FrameRect rect; //!< window-local metres (Spatial::FrameLayout)
+    bool shown;
+    State state;
+    int value;
+};
+/*!
+ * A frame strip's picture and its place (window-local metres) at @p unit: its controls at their own pixel size
+ * (kPixelsPerUnit), their centres on a grid of four pixels (a millimetre or two: the picture is painted again only when
+ * a control moves that far), with a margin clear around them (its outermost pixels are cleared). Centres, not edges:
+ * controls on one line keep their places against each other as the unit follows the head (the curvature slider's knob at
+ * flat has its left edge half a grid step from the track's, and the head's smallest movements shook it a step either way).
+ */
+std::pair<Strip, Spatial::FrameRect> frameStrip(const std::vector<StripSlot> &places, float unit);
 //! The virtual keyboard: glass with key caps and their labels (as they read now: shifted, caps lock), active modifiers lit.
 QImage keyboard(const Spatial::VirtualKeyboard &keyboard, Theme theme);
 //! What the dock shows (Spatial::DockLayout): toggles lit, the time, the volume.
@@ -114,6 +161,12 @@ struct NotificationArt {
 //! What the ray is on: 0 nothing, 1 the card, 2 its close button, kHoveredAction + i its i-th action button.
 constexpr int kHoveredAction = 10;
 QImage notificationCard(const NotificationArt &notification, int hovered, Theme theme);
+//! Rift Home's own short message (what a press did, what to set up): its title and its whole text, wrapped, the card as tall
+//! as they need (at least a notification card's height, NotificationLayout::kCardWidth wide); no icon and no close button
+//! (it takes no ray). @p hovered is unused (paintArt's form).
+QImage hintCard(const NotificationArt &hint, int hovered, Theme theme);
+//! Its height in metres (hintCard's picture at kPixelsPerUnit).
+float hintCardHeight(const NotificationArt &hint);
 //! The dock's list: the newest @p list (at most NotificationLayout::kMaxRows) of @p count, "Clear all"; @p hovered: the ray's
 //! (as notificationCard's, ClearAll's part for "Clear all").
 QImage notificationList(const QList<NotificationArt> &list, int count, int hoveredRow, int hoveredPart, Theme theme);

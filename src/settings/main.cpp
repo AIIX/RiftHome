@@ -238,6 +238,7 @@ int main(int argc, char **argv)
     RiftHome::Settings::DateTime dateTime;
     RiftHome::Settings::RiftSettings riftSettings;
     RiftHome::Settings::System system;
+    RiftHome::Settings::Autostart autostart;
     const bool agent = parser.isSet(agentOption);
     RiftHome::Settings::Authentication auth(agent);
     if (agent) {
@@ -256,6 +257,7 @@ int main(int argc, char **argv)
     RiftHome::Settings::Video3dSetup video3dSetup(&riftSettings);
     context->setContextProperty(QStringLiteral("video3dSetup"), &video3dSetup);
     context->setContextProperty(QStringLiteral("system"), &system);
+    context->setContextProperty(QStringLiteral("autostart"), &autostart);
     context->setContextProperty(QStringLiteral("auth"), &auth);
     context->setContextProperty(QStringLiteral("startPage"), std::max(page, 0));
     context->setContextProperty(QStringLiteral("startHidden"), agent);

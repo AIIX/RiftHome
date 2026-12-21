@@ -71,6 +71,57 @@ private Q_SLOTS:
         QVERIFY(GpuProfile::choose(laptop) == std::optional<size_t>(1));
     }
 
+    //! Two dedicated cards and no headset seen (the CV1 shows its display only once a runtime wakes it): the card it was
+    //! on last time, else the boot GPU's (the desktop's card), never simply the first (an Intel Arc as card0 took it).
+    void twoCardsWithoutTheHeadsetSeen()
+    {
+        std::vector<GpuDevice> box = {device(0, 0x8086, "i915", false, false), device(1, 0x10de, "nvidia", true, false)};
+        box[0].kind = box[1].kind = GpuDevice::Kind::Discrete;
+        box[0].pci = QStringLiteral("0000:05:00.0");
+        box[1].pci = QStringLiteral("0000:01:00.0");
+        QVERIFY(GpuProfile::choose(box) == std::optional<size_t>(1)); // the boot GPU's
+        QVERIFY(GpuProfile::choose(box, QStringLiteral("0000:01:00.0")) == std::optional<size_t>(1));
+        QVERIFY(GpuProfile::choose(box, QStringLiteral("0000:05:00.0")) == std::optional<size_t>(0)); // where it was last time
+        QVERIFY(GpuProfile::choose(box, QStringLiteral("0000:09:00.0")) == std::optional<size_t>(1)); // a card gone: as without
+        // The headset seen wins over all of it.
+        box[0].headset = true;
+        QVERIFY(GpuProfile::choose(box, QStringLiteral("0000:01:00.0")) == std::optional<size_t>(0));
+    }
+
+    //! A second dedicated card (for work beside the frames, the 3D depth model): one Vulkan calls discrete that is not
+    //! the headset's; never the processor's own graphics, nor a card Vulkan did not answer for.
+    void secondCardIsDedicatedAndNotTheHeadsets()
+    {
+        // This box: the headset on the NVIDIA card, an Intel Arc beside it, and the processor's own graphics.
+        GpuProfile box;
+        box.devices = {device(0, 0x8086, "xe", false, false), device(1, 0x10de, "nvidia", true, true), device(2, 0x1002, "amdgpu", false, false)};
+        box.devices[0].kind = GpuDevice::Kind::Discrete;
+        box.devices[1].kind = GpuDevice::Kind::Discrete;
+        box.devices[2].kind = GpuDevice::Kind::Integrated;
+        box.chosen = GpuProfile::choose(box.devices);
+        QVERIFY(box.chosen == std::optional<size_t>(1));
+        QCOMPARE(box.secondCard(), &box.devices[0]);
+        // Only the headset's card and the processor's graphics: none.
+        GpuProfile one;
+        one.devices = {device(0, 0x1002, "amdgpu", true, false), device(1, 0x10de, "nvidia", false, true)};
+        one.devices[0].kind = GpuDevice::Kind::Integrated;
+        one.devices[1].kind = GpuDevice::Kind::Discrete;
+        one.chosen = GpuProfile::choose(one.devices);
+        QVERIFY(!one.secondCard());
+        // Without Vulkan's word on the other card: none (never a guess).
+        GpuProfile unknown;
+        unknown.devices = {device(0, 0x10de, "nvidia", true, true), device(1, 0x10de, "nvidia", false, false)};
+        unknown.devices[0].kind = GpuDevice::Kind::Discrete;
+        unknown.chosen = GpuProfile::choose(unknown.devices);
+        QVERIFY(!unknown.secondCard());
+        // Two NVIDIA cards, the headset on the second: the first is the second card.
+        GpuProfile twin;
+        twin.devices = {device(0, 0x10de, "nvidia", true, false), device(1, 0x10de, "nvidia", false, true)};
+        twin.devices[0].kind = twin.devices[1].kind = GpuDevice::Kind::Discrete;
+        twin.chosen = GpuProfile::choose(twin.devices);
+        QCOMPARE(twin.secondCard(), &twin.devices[0]);
+    }
+
     void nvidiaPath()
     {
         GpuProfile profile;

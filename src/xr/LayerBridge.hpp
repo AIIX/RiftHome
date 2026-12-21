@@ -5,6 +5,7 @@
 #include "color/ColorDescription.hpp"
 
 #include <QByteArray>
+#include <QRect>
 #include <QImage>
 #include <QString>
 #include <QStringList>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace RiftHome::Xr
@@ -55,8 +57,12 @@ struct BufferHandoff {
         return cropHeight > 0 ? cropHeight : height;
     }
     std::vector<DmabufPlane> planes; //!< dmabuf
-    QByteArray pixels; //!< shm: a copy of the client's pixels
-    int stride = 0; //!< shm
+    QByteArray pixels; //!< shm: a copy of the client's pixels (only shmDamage's rows when that is set)
+    int stride = 0; //!< shm: of pixels
+    //! shm from a client: the part of the picture in pixels (empty: all of it, width x height), what changed since the
+    //! picture the XR side last uploaded (Wayland::ShmDamage); and this commit's serial, for markShmConsumed().
+    QRect shmDamage;
+    uint64_t shmSerial = 0;
     int acquireFence = -1; //!< sync_file that signals when the client's GPU has written the buffer; -1: none. Owned
     Color::LayerPlan plan;
     bool alpha = false; //!< the format has alpha (premultiplied, Wayland's rule)
@@ -139,6 +145,7 @@ struct PointerEvent {
         MediaPause, //!< the live view starts: what plays pauses (no window)
         MediaResume, //!< it ends: what it paused plays again (no window)
         Redraw, //!< the window's pictures again (its current buffers, as if just committed): shown in other colours, paused
+        Film3d, //!< the window shows a 3D film in 3D (pressed) or no longer: its app hides what it draws over it (mpv)
     };
     Type type = Type::Motion;
     int windowId = 0;
@@ -168,6 +175,12 @@ public:
     void publishBuffer(uint64_t surfaceId, std::unique_ptr<BufferHandoff> buffer);
     void publishScene(std::vector<WindowPlacement> windows);
     void surfaceDestroyed(uint64_t surfaceId);
+    //! The XR side uploaded the shm picture @p serial of @p surfaceId (its kept image is that picture now).
+    void markShmConsumed(uint64_t surfaceId, uint64_t serial);
+    //! The last shm picture of @p surfaceId the XR side uploaded; 0: none, or its kept image is gone (all again).
+    uint64_t shmConsumed(uint64_t surfaceId) const;
+    //! The XR side's kept image of @p surfaceId is gone: the next shm picture carries all of it.
+    void resetShmConsumed(uint64_t surfaceId);
     //! A client buffer handed over before (BufferHandoff::bufferId) is gone: its import goes.
     void bufferDestroyed(uint64_t bufferId);
     /*!
@@ -292,6 +305,8 @@ private:
     uint32_t m_card = 0;
     std::atomic<uint64_t> m_notificationRevision{0};
     std::mutex m_mutex;
+    mutable std::mutex m_shmMutex;
+    std::unordered_map<uint64_t, uint64_t> m_shmConsumed; //!< markShmConsumed()
     std::vector<WindowPlacement> m_windows;
     std::map<uint64_t, std::unique_ptr<BufferHandoff>> m_pending;
     std::vector<uint64_t> m_destroyed;

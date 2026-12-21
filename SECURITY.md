@@ -47,11 +47,9 @@ with it, the Rift Home version (Settings, About) or commit, and whether and how 
 
 ## After you report
 
-- Reports are reviewed as time allows; there are no fixed response times.
-- The maintainer may ask for more information.
+- The maintainer reads every report and replies with questions or a decision.
 - Whether a report is treated as a vulnerability, and when it is fixed, is the maintainer's decision.
-- Fixes ship in normal releases. Whether a fix gets a release note or an advisory is the maintainer's decision; there
-  is no CVE process by default.
+- Fixes ship in normal releases. Whether a fix gets a release note or an advisory is the maintainer's decision.
 
 Please keep the details private until a fix is released, and tell the maintainer first if you plan to publish
 anything about it. If the problem is mentioned publicly, you can ask to be credited. There is no bug bounty.

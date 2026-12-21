@@ -113,6 +113,12 @@ public:
     int pausePlaying();
     //! The ones pausePlaying() paused, playing again.
     void resumePaused();
+    /*!
+     * @p pid's mpv shows a 3D film in 3D (each eye its own half of the picture), or no longer: told to Rift Home's script
+     * for mpv (script-message rift-home-3d on|off), which hides what mpv draws over the film while it does (its controls,
+     * messages and subtitles: drawn across both halves, each eye saw part of them) and shows them as they were after.
+     */
+    void setFilm3d(qint64 pid, bool on);
 
 Q_SIGNALS:
     //! @p pid's mpv shows a scene whose peak is @p maxNits and average @p averageNits (0: none known; both 0 also when

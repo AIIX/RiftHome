@@ -6,6 +6,7 @@
 #include "app/MpvWatcher.hpp"
 #include "app/Chromium.hpp"
 #include "app/FirefoxPrefs.hpp"
+#include "app/FlatpakGl.hpp"
 #include "app/GpuProfile.hpp"
 #include "app/BusForwarder.hpp"
 #include "app/ControlsService.hpp"
@@ -22,6 +23,7 @@
 #include <QGuiApplication>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
+#include <QDBusMessage>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -220,13 +222,66 @@ RiftHome::Xr::XrCompositor::LiveSettings liveSettings(const QJsonObject &setting
     // off the frame loop: the runtime's library loads once (only when one is chosen and its model is there).
     const QJsonObject video3d = group("video3d");
     live.video3dReady = RiftHome::Video3d::ready(video3d);
+    const RiftHome::Video3d::SetupNeed need = RiftHome::Video3d::setupNeed(video3d);
+    live.video3dNeed = need.title;
+    live.video3dNeedHow = need.headset;
     if (live.video3dReady) {
         live.video3dRuntime = video3d.value(QStringLiteral("runtime")).toString();
         live.video3dModel = RiftHome::Video3d::modelPath(*RiftHome::Video3d::depthModel(video3d.value(QStringLiteral("model")).toString()));
     }
     live.video3dStrength = RiftHome::Video3d::depthStrength(video3d.value(QStringLiteral("depth")).toString());
     live.video3dRounder = video3d.value(QStringLiteral("look")).toString() == QLatin1String("rounder");
+    live.video3dDevice = video3d.value(QStringLiteral("device")).toString();
     return live;
+}
+
+/*!
+ * The card the 3D depth model runs on (Settings' 3D setup, "video3d.device"): a second dedicated card when chosen and
+ * there is one (GpuProfile::secondCard: never an integrated one), else the headset's card; each with a runtime that runs
+ * on it (Video3d::runtimeForCard: the one chosen when it does, else OpenVINO on an Intel card, TensorRT or ONNX Runtime
+ * on an NVIDIA one, ONNX Runtime on an AMD one), when installed. Off the frame loop (the runtimes' libraries looked at).
+ */
+void placeVideo3d(RiftHome::Xr::XrCompositor::LiveSettings &live, const RiftHome::App::GpuProfile &gpu)
+{
+    using namespace RiftHome::Video3d;
+    const RiftHome::App::GpuDevice *headset = gpu.gpu();
+    live.video3dCardPci = headset ? headset->pci : QString();
+    live.video3dCardName = headset ? headset->name : QString();
+    const RiftHome::App::GpuDevice *second = gpu.secondCard();
+    const std::optional<Runtime> chosen = runtimeFromId(live.video3dRuntime);
+    if (!live.video3dReady || !chosen) {
+        return;
+    }
+    const QStringList providers = onnxRuntimeStatus().gpuProviders;
+    const bool tensorRt = tensorRtStatus().available;
+    // The headset's card: a runtime that runs on it (one chosen for an Intel second card does not on an NVIDIA one).
+    const auto onHeadset = [&] {
+        if (headset) {
+            const Runtime runtime = runtimeForCard(*chosen, headset->vendorId, providers, tensorRt);
+            if (runtime != *chosen && runtimeStatus(runtime).available) {
+                live.video3dRuntime = runtimeId(runtime);
+            }
+        }
+    };
+    if (depthCardFromId(live.video3dDevice) != DepthCard::Second) {
+        onHeadset();
+        return;
+    }
+    if (!second) {
+        qInfo("3D video: a second card is chosen for the depth model, but there is no second dedicated card: the headset's");
+        onHeadset();
+        return;
+    }
+    const Runtime runtime = runtimeForCard(*chosen, second->vendorId, providers, tensorRt);
+    if (const RuntimeStatus status = runtimeStatus(runtime); !status.available) {
+        qInfo("3D video: the second card (%s) needs %s, not here (%s): the depth model on the headset's card", qPrintable(second->name),
+              qPrintable(runtimeId(runtime)), qPrintable(status.reason));
+        onHeadset();
+        return;
+    }
+    live.video3dRuntime = runtimeId(runtime);
+    live.video3dCardPci = second->pci;
+    live.video3dCardName = second->name;
 }
 
 /*!
@@ -486,6 +541,21 @@ int main(int argc, char **argv)
         },
         &server);
     notifications->registerOnBus();
+    // Flatpak apps after an NVIDIA driver update without its Flatpak extension draw on the processor (a judder in the
+    // headset): said once a start, with the command, a few seconds in so the headset shows it (RiftLinux's words).
+    QTimer::singleShot(8000, &server, [notifications] {
+        const RiftHome::App::FlatpakGlStatus flatpakGl = RiftHome::App::flatpakGlStatus();
+        if (flatpakGl.driver.isEmpty()) {
+            return;
+        }
+        if (flatpakGl.ok()) {
+            qInfo().noquote() << "Flatpak:" << flatpakGl.message();
+            return;
+        }
+        qWarning().noquote() << "Flatpak:" << flatpakGl.message();
+        notifications->Notify(QStringLiteral("Rift Home"), 0, QString(), flatpakGl.title(), flatpakGl.message(), {},
+                              {{QStringLiteral("urgency"), 1}}, -1);
+    });
     // The desktop's password stores on Rift Home's bus too, while nested: the ones the desktop's login unlocked, so no app
     // here meets a locked one asking for its password. Rift Home's own bus would
     // otherwise start its own, locked: flatpak Chromium on KDE goes through kwalletd6 to ksecretd's Secret Service
@@ -511,6 +581,8 @@ int main(int argc, char **argv)
     }
     // What plays, paused while the live view shows (set once the mpvs are followed, below).
     std::function<void(bool)> pauseMedia;
+    // A window shows a 3D film in 3D, or no longer: its app told (an mpv hides what it draws over the film; set below).
+    std::function<void(int windowId, bool on)> film3d;
     // The XR side: buffers go back to the Wayland thread through the event loop.
     std::unique_ptr<RiftHome::Xr::LayerBridge> bridge;
     if (parser.isSet(xrOption)) {
@@ -519,8 +591,8 @@ int main(int argc, char **argv)
                 server.releaseBuffer(token);
             }, Qt::QueuedConnection);
         });
-        bridge->setInputHandler([&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, volumeCommand](const RiftHome::Xr::PointerEvent &event) {
-            QMetaObject::invokeMethod(&server, [&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, volumeCommand, event] {
+        bridge->setInputHandler([&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, &film3d, volumeCommand](const RiftHome::Xr::PointerEvent &event) {
+            QMetaObject::invokeMethod(&server, [&server, &apps, &appLauncher, &settingsCommand, &notifications, &pauseMedia, &film3d, volumeCommand, event] {
                 using Type = RiftHome::Xr::PointerEvent::Type;
                 const QString sink = QStringLiteral("@DEFAULT_AUDIO_SINK@");
                 switch (event.type) {
@@ -557,6 +629,11 @@ int main(int argc, char **argv)
                 case Type::NotificationDismiss:
                     if (notifications) {
                         notifications->dismiss(event.button);
+                    }
+                    return;
+                case Type::Film3d:
+                    if (film3d) {
+                        film3d(event.windowId, event.pressed);
                     }
                     return;
                 case Type::MediaPause:
@@ -653,7 +730,9 @@ int main(int argc, char **argv)
     // The GPU (GpuProfile): the one the headset is plugged into, found by Rift Home itself on any machine. Rift Home
     // renders there (wlroots would take the first GPU, a laptop's integrated one), so apps draw and decode video there
     // too and their buffers never cross GPUs. Only for Rift Home's renderer: not passed on to the apps.
-    const RiftHome::App::GpuProfile gpu = RiftHome::App::GpuProfile::detect();
+    // (The headset's card the last time a runtime said so: XrCompositor keeps it in the state folder.)
+    const QString gpuStateDir = parser.isSet(stateDirOption) ? parser.value(stateDirOption) : defaultStateDir();
+    const RiftHome::App::GpuProfile gpu = RiftHome::App::GpuProfile::detect(RiftHome::App::GpuProfile::rememberedHeadsetCard(gpuStateDir));
     qInfo("%s", qPrintable(gpu.describe()));
     QByteArray gpuVariable;
     if (const RiftHome::App::GpuDevice *chosen = gpu.gpu()) {
@@ -739,7 +818,8 @@ int main(int argc, char **argv)
             }
         }
         const QString defaultRoom = xrOptions.environment; // --xr-environment: offered in Settings whatever room is chosen
-        const RiftHome::Xr::XrCompositor::LiveSettings live = liveSettings(settings, defaultRoom);
+        RiftHome::Xr::XrCompositor::LiveSettings live = liveSettings(settings, defaultRoom);
+        placeVideo3d(live, gpu);
         server.setAppScale(appScaleOf(settings));
         server.setScenePeaksOn(settings.value(QStringLiteral("video")).toObject().value(QStringLiteral("scenePeaks")).toBool(true));
         // The runtime's picture as it starts with Rift Home (rift-home-start.sh and the runtime's start below read the same).
@@ -767,10 +847,16 @@ int main(int argc, char **argv)
         xrOptions.windowCurve = live.windowCurve;
         xrOptions.buttons = live.buttons;
         xrOptions.video3dReady = live.video3dReady;
+        xrOptions.video3dNeed = live.video3dNeed;
+        xrOptions.video3dNeedHow = live.video3dNeedHow;
         xrOptions.video3dRuntime = live.video3dRuntime;
         xrOptions.video3dModel = live.video3dModel;
         xrOptions.video3dStrength = live.video3dStrength;
         xrOptions.video3dRounder = live.video3dRounder;
+        xrOptions.video3dCardPci = live.video3dCardPci;
+        xrOptions.video3dCardName = live.video3dCardName;
+        xrOptions.headsetCardFile = RiftHome::App::GpuProfile::headsetCardFile(stateDir);
+        xrOptions.renderCardPci = gpu.gpu() ? gpu.gpu()->pci : QString();
         // The Settings app finds Rift Home's settings and Rift Home itself (to leave it) through these.
         qputenv("RIFT_HOME_STATE_DIR", QFileInfo(stateDir).absoluteFilePath().toUtf8());
         qputenv("RIFT_HOME_PID", QByteArray::number(QCoreApplication::applicationPid()));
@@ -936,7 +1022,21 @@ int main(int argc, char **argv)
             });
             steamvrWatch->start(1000);        } else {
             // Closed from the Rift panel (or the runtime gone): Rift Home quits with its apps, as when left from Settings.
+            // SteamVR started by hand stops RiftLinux's runtime and takes the headset: said on the desktop (the headset
+            // is SteamVR's now), on the desktop's own notifications.
             xr->setRuntimeClosedHandler([&server] {
+                const QString desktopBus = qEnvironmentVariable("RIFT_HOME_DESKTOP_BUS");
+                if (!desktopBus.isEmpty() && (processRunning(QByteArrayLiteral("vrserver")) || processRunning(QByteArrayLiteral("vrcompositor")))) {
+                    qInfo("SteamVR took the headset: Rift Home closes");
+                    const QDBusConnection desktop = QDBusConnection::connectToBus(desktopBus, QStringLiteral("desktop-notify"));
+                    QDBusMessage notify = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.Notifications"),
+                                                                         QStringLiteral("/org/freedesktop/Notifications"),
+                                                                         QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("Notify"));
+                    notify << QStringLiteral("Rift Home") << 0u << QStringLiteral("rift-home") << QStringLiteral("SteamVR took the headset")
+                           << QStringLiteral("Rift Home closed. Start it again from your app menu after you leave SteamVR.") << QStringList()
+                           << QVariantMap() << -1;
+                    desktop.call(notify, QDBus::Block, 2000);
+                }
                 emit server.quitRequested();
             });
             xr->start();
@@ -966,7 +1066,7 @@ int main(int argc, char **argv)
         QObject::connect(watcher, &QFileSystemWatcher::directoryChanged, &server, reload);
         QObject::connect(watcher, &QFileSystemWatcher::fileChanged, &server, reload);
         auto applied = std::make_shared<QJsonObject>(settings);
-        QObject::connect(debounce, &QTimer::timeout, &server, [watcher, applied, defaultRoom, &server, &xr, &appLauncher, &withProfile, &refreshXResources] {
+        QObject::connect(debounce, &QTimer::timeout, &server, [watcher, applied, defaultRoom, &server, &xr, &appLauncher, &withProfile, &refreshXResources, &gpu] {
             if (!watcher->files().contains(settingsFile) && QFileInfo::exists(settingsFile)) {
                 watcher->addPath(settingsFile); // replaced by a new file: follow it again
             }
@@ -978,7 +1078,9 @@ int main(int argc, char **argv)
             const QJsonObject now = QJsonDocument::fromJson(file.readAll()).object();
             if (now != *applied) {
                 *applied = now;
-                xr->applySettings(liveSettings(now, defaultRoom));
+                RiftHome::Xr::XrCompositor::LiveSettings live = liveSettings(now, defaultRoom);
+                placeVideo3d(live, gpu);
+                xr->applySettings(live);
                 server.setAppScale(appScaleOf(now));
                 server.setScenePeaksOn(now.value(QStringLiteral("video")).toObject().value(QStringLiteral("scenePeaks")).toBool(true));
                 if (appLauncher) {
@@ -1020,6 +1122,11 @@ int main(int argc, char **argv)
     RiftHome::App::MediaPause mediaPause(&mpvWatcher);
     pauseMedia = [&mediaPause](bool pause) {
         pause ? mediaPause.pause() : mediaPause.resume();
+    };
+    film3d = [&server, &mpvWatcher](int windowId, bool on) {
+        if (const qint64 pid = server.windowPid(windowId); pid > 0) {
+            mpvWatcher.setFilm3d(pid, on);
+        }
     };
     // The user's own folder, and Rift Home's own app settings' (apps started with "Use my own app data" off read theirs).
     if (QFile script(QStringLiteral(":/mpv/rift-home.lua")); script.open(QIODevice::ReadOnly)) {
@@ -1196,6 +1303,14 @@ int main(int argc, char **argv)
             launcher.launch(command);
         }
     });
+    // Desk checks: RIFT_HOME_TEST_LAUNCH=<seconds>:<command> starts a program that long after the start, through the
+    // launcher, as the dock and Home do.
+    if (const QString test = qEnvironmentVariable("RIFT_HOME_TEST_LAUNCH"); test.contains(QLatin1Char(':'))) {
+        const QString command = test.section(QLatin1Char(':'), 1);
+        QTimer::singleShot(test.section(QLatin1Char(':'), 0, 0).toInt() * 1000, &launcher, [&launcher, command] {
+            launcher.launch(command);
+        });
+    }
 
     // Programs are asked to quit while the server still serves them, then the server stops.
     bool stopping = false;
@@ -1327,6 +1442,40 @@ int main(int argc, char **argv)
             });
         }
     }
+    // RIFT_HOME_TEST_CLOSE=<seconds>[,<seconds>...] (desk checks): then the oldest window open is asked to close, as the
+    // frame's Close does (the app ends by itself), the moment logged on the monotonic clock (the runtime's frame log's).
+    for (const QString &at : qEnvironmentVariable("RIFT_HOME_TEST_CLOSE").split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        QTimer::singleShot(int(at.toDouble() * 1000), &server, [&server] {
+            const auto windows = server.mappedWindowSizes();
+            if (windows.empty()) {
+                return;
+            }
+            const int id = std::get<0>(*std::min_element(windows.begin(), windows.end()));
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            qInfo("test: window %d asked to close (as the frame's Close) at monotonic %lld ns", id,
+                  static_cast<long long>(now.tv_sec) * 1000000000LL + now.tv_nsec);
+            RiftHome::Xr::PointerEvent e;
+            e.type = RiftHome::Xr::PointerEvent::Type::Close;
+            e.windowId = id;
+            server.handleXrInput(e);
+        });
+    }
+    // RIFT_HOME_TEST_KEY=<seconds>:<evdev key code>[,...] (desk checks): then that key pressed and let go in the window with
+    // the keyboard focus, as the virtual keyboard types it (33: f, a player's fullscreen).
+    for (const QString &item : qEnvironmentVariable("RIFT_HOME_TEST_KEY").split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        const uint32_t key = item.section(QLatin1Char(':'), 1).toUInt();
+        QTimer::singleShot(int(item.section(QLatin1Char(':'), 0, 0).toDouble() * 1000), &server, [&server, key] {
+            qInfo("test: key %u typed", key);
+            RiftHome::Xr::PointerEvent e;
+            e.type = RiftHome::Xr::PointerEvent::Type::Key;
+            e.button = key;
+            e.pressed = true;
+            server.handleXrInput(e);
+            e.pressed = false;
+            server.handleXrInput(e);
+        });
+    }
     // RIFT_HOME_TEST_HOVER=<ms> (desk checks): the pointer over every window's middle, moving a little, then off them, by
     // turns every <ms>: what a hand on a controller does (a video page shows its controls, hides them again).
     if (const int hoverMs = qEnvironmentVariableIntValue("RIFT_HOME_TEST_HOVER"); hoverMs > 0) {
@@ -1363,6 +1512,7 @@ int main(int argc, char **argv)
 
     const int result = app.exec();
     pauseMedia = nullptr; // its MediaPause goes before the bridge
+    film3d = nullptr; // (the mpvs' watcher too)
     launcher.terminateAll();
     // The XR thread first, then the handoff; the server unlocks whatever is still locked.
     xr.reset();

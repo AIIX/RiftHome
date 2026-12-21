@@ -4,10 +4,10 @@
 Type=Application
 Name=Rift Home
 GenericName=VR Desktop
-Comment=Your apps around you in the Oculus Rift (RiftLinux's runtime)
+Comment=Your apps, films and games in a room around you in the Oculus Rift
 Exec=@ROOT@/scripts/rift-home-start.sh
 Icon=@ROOT@/data/rift-home.svg
 Terminal=false
 Categories=Utility;
-Keywords=VR;Rift;Oculus;headset;
+Keywords=VR;Rift;Oculus;headset;desktop;cinema;HDR;3D;games;
 StartupNotify=false

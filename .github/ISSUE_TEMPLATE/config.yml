@@ -13,6 +13,6 @@ contact_links:
   - name: Question or help
     url: https://github.com/AIIX/RiftHome/discussions
     about: Ask questions in Discussions; issues are for reproducible bugs and feature proposals.
-  - name: Known limitations
-    url: https://github.com/AIIX/RiftHome/blob/main/docs/known-limitations.md
-    about: Check the known limitations and Troubleshooting before filing a bug.
+  - name: What Rift Home runs on
+    url: https://github.com/AIIX/RiftHome/blob/main/docs/compatibility.md
+    about: Check the compatibility page and Troubleshooting before filing a bug.

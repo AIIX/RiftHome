@@ -12,19 +12,20 @@ Q_LOGGING_CATEGORY(lcVideo3d, "rifthome.video3d")
 namespace RiftHome::Video3d
 {
 
-QSize modelInputSize(int width, int height)
+QSize modelInputSize(int width, int height, int longSide)
 {
+    longSide = std::clamp(longSide / 14 * 14, kModelShortSideMin, kModelLongSide);
     if (width <= 0 || height <= 0) {
-        return {kModelLongSide, kModelLongSide};
+        return {longSide, longSide};
     }
-    const auto side = [](double pixels) {
+    const auto side = [longSide](double pixels) {
         const int patches = int(std::lround(pixels / 14.0));
-        return std::clamp(patches * 14, kModelShortSideMin, kModelLongSide);
+        return std::clamp(patches * 14, kModelShortSideMin, longSide);
     };
     if (width >= height) {
-        return {kModelLongSide, side(double(kModelLongSide) * height / width)};
+        return {longSide, side(double(longSide) * height / width)};
     }
-    return {side(double(kModelLongSide) * width / height), kModelLongSide};
+    return {side(double(longSide) * width / height), longSide};
 }
 
 void prepareInput(const uint8_t *rgba, int width, int height, int stride, QSize size, std::vector<float> &planes)
@@ -84,9 +85,18 @@ void prepareInput(const uint8_t *rgba, int width, int height, int stride, QSize 
     }
 }
 
-std::unique_ptr<DepthRunner> DepthRunner::create(Runtime runtime, const QString &modelPath, const QString &cacheDir, QString *error)
+std::unique_ptr<DepthRunner> DepthRunner::create(Runtime runtime, const QString &modelPath, const QString &cacheDir, const QString &cardPci,
+                                                 QString *error)
 {
-    return runtime == Runtime::TensorRt ? createTensorRtRunner(modelPath, cacheDir, error) : createOnnxRuntimeRunner(modelPath, error);
+    switch (runtime) {
+    case Runtime::TensorRt:
+        return createTensorRtRunner(modelPath, cacheDir, cardPci, error);
+    case Runtime::OpenVino:
+        return createOpenVinoRunner(modelPath, cacheDir + QStringLiteral("/openvino"), cardPci, error);
+    case Runtime::OnnxRuntime:
+        break;
+    }
+    return createOnnxRuntimeRunner(modelPath, cardPci, error);
 }
 
 } // namespace RiftHome::Video3d

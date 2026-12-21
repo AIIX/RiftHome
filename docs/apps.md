@@ -42,8 +42,8 @@ Chromium-based browsers (Chromium, Google Chrome, Brave and the like, also from 
   as they are, and you need no flags. A WebXR page can then start a VR session. Chromium's system-call filter
   (seccomp) is off for a browser Rift Home starts: Chromium starts the graphics driver in its XR process, NVIDIA's
   driver makes a call there that the filter refuses, and the session fails ("XRSession creation failed"). Its other
-  sandbox stays on. Tested with Chromium 157 from Flathub (`org.chromium.Chromium`). See
-  [Known limitations](known-limitations.md).
+  sandbox stays on. Works with Chromium 157 from Flathub (`org.chromium.Chromium`). See
+  [What Rift Home runs on](compatibility.md).
 - **Title bar.** Chromium draws its own title bar and border by default, which would sit inside Rift Home's own window
   frame. Rift Home switches it to "Use system title bar and borders" while it runs. With your own profile, the previous
   value comes back after the browser has closed.
@@ -55,8 +55,13 @@ Chromium-based browsers (Chromium, Google Chrome, Brave and the like, also from 
 
 mpv starts with `--target-colorspace-hint=yes --target-colorspace-hint-mode=source` added, so that HDR video is
 described by the film's own metadata and shown as it was made. Your mpv.conf is not changed. If you give the options
-yourself, Rift Home leaves them as you wrote them. Rift Home was tested with mpv's `gpu-next` video output
+yourself, Rift Home leaves them as you wrote them. Rift Home works with mpv's `gpu-next` video output
 (`--vo=gpu-next`).
+
+When a 3D film from mpv shows in 3D, Rift Home's script for mpv hides mpv's controls, messages and subtitles,
+because mpv draws them across both pictures and each eye would see a different part of them. While it does, a click
+on the film (the trigger, or A) pauses and plays it. Everything comes back as you had it when 3D is turned off. An mpv
+without the script (see below) keeps showing them.
 
 On the cinema screen, the row under an mpv film has two colour buttons after the shapes. **Original** shows the film's
 colours as they are. **Vibrant** makes blues, cyans, greens and the green-gold of hazel eyes more vivid, raising the
@@ -105,21 +110,27 @@ The mpv that Stremio starts gets the same as an mpv started from Home, through R
 
 ## Steam and Proton games
 
-Steam and most games run as X11 apps through XWayland. They draw at the desktop's size by default and are hard to read in the
-headset, so Rift Home tells them to draw larger: **Settings, Display & Room, Older apps** (200 percent by default).
-It applies when Steam starts, so quit Steam fully and open it again after a change.
+Steam and many games run as X11 apps through XWayland. Rift Home tells them to draw larger, so text is sharp and easy
+to read in the headset: **Settings, Display & Room, Older apps** (200 percent by default). It applies when Steam
+starts, so quit Steam fully and open it again after a change.
 
-Proton games run the same way. VR games started from Rift Home use RiftLinux's runtime, also inside Steam's
-container. For Proton VR games Rift Home uses xrizer (an OpenVR layer on OpenXR) when it is installed in
-`/opt/xrizer`, so they do not need SteamVR. A game that goes full screen takes the place in front of you.
-For gamepad games see game mode in [Using Rift Home](using-rift-home.md).
+Proton games run the same way. A game that goes full screen takes the place in front of you, and Cinema puts it on
+one large screen. For gamepad games, game mode turns the Touch controllers into an Xbox 360 controller (see
+[Using Rift Home](using-rift-home.md#games-and-game-mode)).
+
+VR games started from Rift Home use RiftLinux's runtime, also inside Steam's container. For Proton VR games Rift Home
+uses xrizer (an OpenVR layer on OpenXR), so they do not need SteamVR. It finds xrizer the way RiftLinux does: the
+`RIFT_HOME_XRIZER` environment variable (a folder, or `0` for none), then `riftlinux-setup xrizer path`, then
+`/opt/xrizer`. Rift Home gives the games its own OpenVR paths file for this, and your SteamVR settings stay as they are.
 
 ## Flatpak apps
 
 Flatpak apps start like any other. Rift Home gives their sandbox the Wayland connection and the video decoding settings
 they need. A Flatpak Chromium also gets, for that start only, what WebXR needs from RiftLinux's runtime: its socket,
 the runtime file and read-only access to the runtime library. You set no Flatpak overrides yourself, and your own are
-left alone.
+left alone. On NVIDIA, Rift Home shows a notification, "NVIDIA driver for Flatpak apps", with the command to install
+when the Flatpak extension for your driver version is missing
+([Troubleshooting](troubleshooting.md#flatpak-apps-stutter-after-an-nvidia-driver-update)).
 
 ## Password prompts
 

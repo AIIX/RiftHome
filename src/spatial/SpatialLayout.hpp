@@ -71,6 +71,10 @@ struct SpatialWindow {
     //! What its 3D shows now: a 3D film's two pictures found in it (side by side, top and bottom), or Off (its 2D
     //! picture: made 3D from its depth); found while its 3D is on.
     Stereo stereo = Stereo::Off;
+    //! While its 3D film fills it with a full picture each eye: its size that much larger (Spatial::windowStretch), each
+    //! eye's picture filling it at the film's own shape; 1 otherwise.
+    float stretchX = 1.0f;
+    float stretchY = 1.0f;
     //! Its film's colours made vibrant (the cinema screen's colour buttons, mpv): remembered for its app, the next film
     //! opens so too.
     bool vibrant = false;
@@ -144,6 +148,8 @@ public:
     }
     float widthMeters(const SpatialWindow &window) const;
     float heightMeters(const SpatialWindow &window) const;
+    //! Its width at scale 1 (its pixels, stretched while a 3D film fills it): widthMeters() / scale.
+    float unscaledWidth(const SpatialWindow &window) const;
     float pixelsPerMeter() const
     {
         return m_options.pixelsPerMeter;
@@ -226,8 +232,10 @@ public:
     bool togglePin(int windowId);
     //! The window's 3D on or off; returns the new state (false: no such window). Off forgets what it found.
     bool toggleVideo3d(int windowId);
-    //! What the window's 3D found it shows (a 3D film's two pictures, or Off: a 2D picture).
+    //! What the window's 3D found it shows (a 3D film's two pictures, or Off: a 2D picture; also its stretch back to 1).
     void setStereo(int windowId, Stereo mode);
+    //! How much larger it shows while its 3D film fills it (SpatialWindow::stretchX); 1, 1: as its pixels.
+    void setStretch(int windowId, float stretchX, float stretchY);
     //! The window's film in its own colours or vibrant ones, remembered for its app; false when there is no such window.
     bool setVibrant(int windowId, bool vibrant);
     //! The window's place locked (SpatialWindow::locked) or not; returns the new state (false: no such window).

@@ -8,6 +8,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 
+
 namespace RiftHome::Settings
 {
 
@@ -35,6 +36,11 @@ void Video3dSetup::refresh()
 {
     m_tensorRt = tensorRtStatus();
     m_onnxRuntime = onnxRuntimeStatus();
+    m_openVino = openVinoStatus();
+    // The cards as Rift Home sees them (the headset's card it kept, from its state folder: the one beside settings.json).
+    const QString stateDir = qEnvironmentVariableIsSet("RIFT_HOME_STATE_DIR") ? qEnvironmentVariable("RIFT_HOME_STATE_DIR")
+                                                                             : QDir::homePath() + QStringLiteral("/.local/state/rift-home");
+    m_gpu = App::GpuProfile::detect(App::GpuProfile::rememberedHeadsetCard(stateDir));
     Q_EMIT changed();
 }
 
@@ -48,13 +54,63 @@ QString Video3dSetup::chosenModel() const
     return m_settings->video3d().value(QStringLiteral("model")).toString();
 }
 
+const RuntimeStatus &Video3dSetup::status(Runtime runtime) const
+{
+    return runtime == Runtime::TensorRt ? m_tensorRt : runtime == Runtime::OpenVino ? m_openVino : m_onnxRuntime;
+}
+
+Runtime Video3dSetup::runtimeOn(const App::GpuDevice *card) const
+{
+    const Runtime chosen = runtimeFromId(chosenRuntime()).value_or(Runtime::OnnxRuntime);
+    return card ? runtimeForCard(chosen, card->vendorId, m_onnxRuntime.gpuProviders, m_tensorRt.available) : chosen;
+}
+
+const App::GpuDevice *Video3dSetup::cardInUse() const
+{
+    const App::GpuDevice *second = m_gpu.secondCard();
+    if (second && depthCardFromId(m_settings->video3d().value(QStringLiteral("device")).toString()) == DepthCard::Second
+        && status(runtimeOn(second)).available) {
+        return second;
+    }
+    return m_gpu.gpu();
+}
+
+QString Video3dSetup::runtimeInUse() const
+{
+    return runtimeId(runtimeOn(cardInUse()));
+}
+
+namespace
+{
+
+QString cardName(const App::GpuDevice &card)
+{
+    QString name = card.name;
+    return name.remove(QStringLiteral("(R)")).remove(QStringLiteral("(TM)"), Qt::CaseInsensitive).simplified();
+}
+
+} // namespace
+
 QVariantList Video3dSetup::runtimes() const
 {
-    const auto row = [](const QString &id, const QString &name, const RuntimeStatus &s, const QString &detail, bool caution) {
-        return QVariantMap{{QStringLiteral("id"), id},
+    // On the card the model runs on: a runtime installed but not for that card is not offered, and says why.
+    const App::GpuDevice *card = cardInUse();
+    const auto row = [this, card](Runtime runtime, const QString &name, const QString &detail, bool caution) {
+        const RuntimeStatus &s = status(runtime);
+        const bool fits = !card || runsOnCard(runtime, card->vendorId, m_onnxRuntime.gpuProviders)
+            || (runtime == Runtime::OnnxRuntime && m_onnxRuntime.gpuProviders.isEmpty());
+        QString why = s.reason;
+        if (s.available && !fits) {
+            const QString on = card->name.isEmpty() ? QStringLiteral("this card") : cardName(*card);
+            why = runtime == Runtime::TensorRt ? QStringLiteral("For NVIDIA cards only: the depth model runs on the %1.").arg(on)
+                : runtime == Runtime::OpenVino ? QStringLiteral("For Intel cards only: the depth model runs on the %1.").arg(on)
+                                               : QStringLiteral("This build has no support for the %1 (it has %2).")
+                                                     .arg(on, m_onnxRuntime.gpuProviders.join(QStringLiteral(", ")));
+        }
+        return QVariantMap{{QStringLiteral("id"), runtimeId(runtime)},
                            {QStringLiteral("name"), name},
-                           {QStringLiteral("available"), s.available},
-                           {QStringLiteral("detail"), s.available ? detail : s.reason},
+                           {QStringLiteral("available"), s.available && fits},
+                           {QStringLiteral("detail"), s.available && fits ? detail : why},
                            {QStringLiteral("caution"), caution}};
     };
     const bool cpuOnly = m_onnxRuntime.available && m_onnxRuntime.gpuProviders.isEmpty();
@@ -62,10 +118,65 @@ QVariantList Video3dSetup::runtimes() const
         ? QStringLiteral("No graphics card support in this build: on the CPU, far too slow for video. Install a build for your card: CUDA or "
                          "TensorRT for NVIDIA, MIGraphX or ROCm for AMD, OpenVINO for Intel.")
         : QStringLiteral("On the graphics card through %1.").arg(m_onnxRuntime.gpuProviders.join(QStringLiteral(", ")));
-    return {row(runtimeId(Runtime::TensorRt), QStringLiteral("TensorRT"), m_tensorRt,
+    return {row(Runtime::TensorRt, QStringLiteral("TensorRT"),
                 QStringLiteral("NVIDIA's own, the fastest on an NVIDIA card. A model's first use prepares it for your card: about a minute, once."),
                 false),
-            row(runtimeId(Runtime::OnnxRuntime), QStringLiteral("ONNX Runtime"), m_onnxRuntime, onnxDetail, cpuOnly)};
+            row(Runtime::OnnxRuntime, QStringLiteral("ONNX Runtime"), onnxDetail, cpuOnly),
+            row(Runtime::OpenVino, QStringLiteral("OpenVINO"),
+                QStringLiteral("Intel's own, for Intel Arc cards. A model's first use prepares it for your card: a few seconds, once."), false)};
+}
+
+QVariantList Video3dSetup::cards() const
+{
+    const App::GpuDevice *headset = m_gpu.gpu();
+    const App::GpuDevice *second = m_gpu.secondCard();
+    const auto shownName = [](const App::GpuDevice &card) {
+        return cardName(card);
+    };
+    QVariantList rows;
+    rows << QVariantMap{{QStringLiteral("id"), depthCardId(DepthCard::Headset)},
+                        {QStringLiteral("name"), QStringLiteral("The headset's card")},
+                        {QStringLiteral("available"), true},
+                        {QStringLiteral("detail"), headset && !headset->name.isEmpty() ? shownName(*headset) + QStringLiteral(": the depth model shares it with the picture.")
+                                                                                       : QStringLiteral("The card the headset is plugged into.")},
+                        {QStringLiteral("caution"), false}};
+    QString detail;
+    bool available = false;
+    // A graphics device Vulkan has no driver for (its kernel driver is there, its Vulkan driver not installed): Vulkan,
+    // which tells cards apart, does not see it. Said so, with the package that adds it (never used without it).
+    const App::GpuDevice *unseen = nullptr;
+    for (size_t i = 0; i < m_gpu.devices.size(); ++i) {
+        if (m_gpu.devices[i].kind == App::GpuDevice::Kind::Unknown && (!m_gpu.chosen || i != *m_gpu.chosen)) {
+            unseen = &m_gpu.devices[i];
+        }
+    }
+    if (!second && unseen) {
+        const App::GpuVendor vendor = App::GpuProfile::vendorOf(unseen->vendorId);
+        const QString package = vendor == App::GpuVendor::Intel ? QStringLiteral("vulkan-intel (Mesa's Intel Vulkan driver)")
+            : vendor == App::GpuVendor::Amd                     ? QStringLiteral("vulkan-radeon (Mesa's AMD Vulkan driver)")
+            : vendor == App::GpuVendor::Nvidia                  ? QStringLiteral("NVIDIA's Vulkan driver (nvidia-utils)")
+                                                                : QStringLiteral("its Vulkan driver");
+        detail = QStringLiteral("Another graphics card is here (%1, %2) without a Vulkan driver, so it cannot be told apart from a processor's own "
+                                "graphics. Install %3 to use it.")
+                     .arg(unseen->card.section(QLatin1Char('/'), -1), unseen->kernelDriver, package);
+    } else if (!second) {
+        detail = QStringLiteral("None here: one dedicated graphics card. (A processor's own graphics is never used: slower than the headset's card.)");
+    } else {
+        const Runtime runtime = runtimeOn(second);
+        const RuntimeStatus &status = this->status(runtime);
+        const QString runtimeName = runtime == Runtime::TensorRt ? QStringLiteral("TensorRT") : runtime == Runtime::OpenVino ? QStringLiteral("OpenVINO")
+                                                                                                                             : QStringLiteral("ONNX Runtime");
+        available = status.available;
+        detail = available ? QStringLiteral("%1, through %2: the headset's card is left to the picture, smoother with several windows and fast video.")
+                                 .arg(shownName(*second), runtimeName)
+                           : QStringLiteral("%1: needs %2. %3").arg(shownName(*second), runtimeName, status.reason);
+    }
+    rows << QVariantMap{{QStringLiteral("id"), depthCardId(DepthCard::Second)},
+                        {QStringLiteral("name"), QStringLiteral("A second card")},
+                        {QStringLiteral("available"), available},
+                        {QStringLiteral("detail"), detail},
+                        {QStringLiteral("caution"), (second && !available) || (!second && unseen)}};
+    return rows;
 }
 
 QVariantList Video3dSetup::models() const
@@ -94,14 +205,9 @@ QVariantList Video3dSetup::notices() const
     const auto add = [&list](const char *level, const QString &text) {
         list.append(QVariantMap{{QStringLiteral("level"), QLatin1String(level)}, {QStringLiteral("text"), text}});
     };
-    add("warning", QStringLiteral("Experimental. The depth is a model's estimate from a flat picture: things can look like flat cut-outs, edges can show "
-                                  "halos, and it is not a real 3D film. It needs a capable graphics card; on a slower one the 3D shows late or "
-                                  "not at all."));
-    if (!m_tensorRt.available && !m_onnxRuntime.available) {
-        add("warning", QStringLiteral("Neither runtime is installed: install ONNX Runtime (any graphics card) or, on an NVIDIA card, TensorRT, then "
-                                      "open this again."));
-    }
-    return list;
+    add("info", QStringLiteral("The depth model runs on a graphics card: a faster card gives finer depth, and a second graphics card in the "
+                               "computer can run it on its own (Graphics card, below)."));
+    return list; // what is still missing: needs(), at the top of the sheet
 }
 
 bool Video3dSetup::ready() const
@@ -112,18 +218,44 @@ bool Video3dSetup::ready() const
 QString Video3dSetup::summary() const
 {
     const DepthModel *model = depthModel(chosenModel());
-    const std::optional<Runtime> runtime = runtimeFromId(chosenRuntime());
-    if (ready() && model && runtime) {
-        return QStringLiteral("Ready: %1 with %2. Turn it on in a window's menu (3D).")
-            .arg(model->name, *runtime == Runtime::TensorRt ? QStringLiteral("TensorRT") : QStringLiteral("ONNX Runtime"));
+    if (ready() && model) {
+        const App::GpuDevice *card = cardInUse();
+        const Runtime runtime = runtimeOn(card);
+        const QString runtimeName = runtime == Runtime::TensorRt ? QStringLiteral("TensorRT") : runtime == Runtime::OpenVino ? QStringLiteral("OpenVINO")
+                                                                                                                             : QStringLiteral("ONNX Runtime");
+        return card && !card->name.isEmpty() ? QStringLiteral("Ready: %1 with %2 on the %3. Turn it on in a window's menu (3D).").arg(model->name, runtimeName, cardName(*card))
+                                             : QStringLiteral("Ready: %1 with %2. Turn it on in a window's menu (3D).").arg(model->name, runtimeName);
     }
-    return QStringLiteral("Not set up: a window's 2D video in 3D, from a depth model you download (experimental).");
+    return Video3d::setupNeed(QJsonObject::fromVariantMap(m_settings->video3d())).title + QStringLiteral(": open 3D setup.");
+}
+
+QString Video3dSetup::needs() const
+{
+    return Video3d::setupNeed(QJsonObject::fromVariantMap(m_settings->video3d())).title;
+}
+
+QString Video3dSetup::needsHow() const
+{
+    return Video3d::setupNeed(QJsonObject::fromVariantMap(m_settings->video3d())).setup;
 }
 
 void Video3dSetup::setRuntime(const QString &id)
 {
     if (runtimeFromId(id)) {
         m_settings->setVideo3dOption(QStringLiteral("runtime"), id);
+    }
+}
+
+void Video3dSetup::setCard(const QString &id)
+{
+    const DepthCard card = depthCardFromId(id);
+    m_settings->setVideo3dOption(QStringLiteral("device"), depthCardId(card));
+    // The runtime with it: one that runs on that card (TensorRT chosen for the headset's NVIDIA card, OpenVINO for an
+    // Intel second card), so what the sheet shows in use is what runs.
+    const App::GpuDevice *device = card == DepthCard::Second && m_gpu.secondCard() ? m_gpu.secondCard() : m_gpu.gpu();
+    const Runtime runtime = runtimeOn(device);
+    if (runtimeId(runtime) != chosenRuntime() && status(runtime).available) {
+        m_settings->setVideo3dOption(QStringLiteral("runtime"), runtimeId(runtime));
     }
 }
 

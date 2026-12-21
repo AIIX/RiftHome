@@ -13,8 +13,8 @@ lists them all.
 
 ## Windows
 
-Every app opens as a window in the room, in front of you and beside the windows already there. Windows are flat panels with rounded
-corners that face you, unless you bend them.
+Every app opens as a window in the room, in front of you and beside the windows already there. Windows are flat
+panels with rounded corners that face you, unless you bend them.
 
 ### Point, click and scroll
 
@@ -34,7 +34,7 @@ When you point near a window's edge, its controls appear around it. Pull the tri
 | | Pin | Anchors the window in the room. Press again to free it. |
 | | Size | Steps through maximised, full screen and back to normal. |
 | | Cinema | Shows this window alone as a large screen with the room dimmed. Press again to leave. |
-| | 3D | Plays a 3D film in this window in 3D, or converts its 2D video to 3D once the 3D setup is done. Press again to turn it off. See [3D video](#3d-video). |
+| | 3D | Shows a 3D film in this window in 3D, or converts its 2D video to 3D. Press again to turn it off. See [3D video](#3d-video). |
 | | Minimise | Hides the window. It keeps running. Home's running apps bring it back. |
 | | Close | Closes the window. |
 | Right of the window | Tilt bar | Tilts and turns the window. Point at the bar (or hold the trigger on it) and use the thumbstick: up and down tilt, left and right turn. It goes up to 60 degrees each way. |
@@ -59,9 +59,8 @@ the trigger. The controller buzzes when you grab a window and when your ray move
 
 Windows stay inside the room, with their controls and a quarter of a metre to spare. Pushed farther, a window stops
 there, and it grows no larger than fits. A window farther away than that, for example one placed while the room was
-off, comes nearer and smaller by as much, so it looks the same size. A window behind the room's picture would still be
-drawn in front of it, and your eyes would get two different depths for it. That makes the window seem to slide as you
-move your head, and it can make you feel sick. With the room off, windows go as far as 8 metres.
+off, comes nearer and smaller by as much, so it looks the same size. This keeps every window at one depth for both
+eyes. With the room off, windows go as far as 8 metres.
 
 ### The curve around you
 
@@ -78,15 +77,16 @@ The dock's **Follow all** makes every window follow, or none.
 ### Lying back: Recline
 
 For watching in bed, on a sofa or lying on your side: lie down, look where you want your windows, hold a grip and
-press **B** (the default; change it in [Controllers](controllers.md)). Or press X for the dock (lying back, it opens where you can see it) and choose **Recline**, the figure on
-a lounger: it turns to where you looked when you opened the dock. All your windows, Home, the dock and the keyboard
-turn together, over half a second, and keep their places relative to each other: the window that was in front of you is now in front of your eyes, above you
-when you lie on your back. The room's picture stays where it is, so lying back you see its ceiling behind the
-windows. Pointing, grabbing and moving windows work as before.
+press **B** (the default; change it in [Controllers](controllers.md)). Or press X for the dock (lying back, it opens
+where you can see it) and choose **Recline**, the figure on a lounger: it turns to where you looked when you opened
+the dock. All your windows, Home, the dock and the keyboard turn together, over half a second, and keep their places
+relative to each other: the window that was in front of you is now in front of your eyes, above you when you lie on
+your back. The room's picture stays where it is, so lying back you see its ceiling behind the windows. Pointing,
+grabbing and moving windows work as before.
 
 When you lie on your side, the windows turn with your head. A slight lean of the head does not tilt them. Do it
-again (grip and B, or the dock's Recline) to turn everything back upright. Changed position? Twice: upright, then
-reclined again to where you look now. Rift Home always starts upright.
+again (grip and B, or the dock's Recline) to turn everything back upright. To change position, go upright first, then
+recline again where you look now. Rift Home always starts upright.
 
 ### Full screen and cinema
 
@@ -133,12 +133,19 @@ for details.
 Every window's menu has a **3D** button. Press it on a window that is playing video:
 
 - **3D films**, with their two pictures side by side or one above the other, are detected within about a second, and
-  each eye sees its own picture. A hint tells you which layout was found. Nothing needs to be set up for this.
-- **Other video** is converted to 3D once the 3D setup is done (Settings, Display & Room, 3D setup; see
-  [Settings](settings.md#3d-video)). A depth model estimates how far away each part of the picture is, and Rift Home
-  renders a separate view for each eye. This is experimental: objects can look like flat cut-outs, edges can show
-  halos, and the result is not the same as a real 3D film. Without the setup, a hint says so and the video stays
-  2D.
+  each eye sees its own picture. A hint tells you which layout was found. Nothing needs to be set up for this. A film
+  with a full picture for each eye (side by side twice as wide as the film, or one above the other twice as high) keeps
+  the window's width (or height) and shows at the film's own shape, so its window grows when 3D starts. In mpv, its
+  controls, messages and subtitles are hidden while the film shows in 3D, because mpv draws them across both pictures.
+  The trigger or A pauses and plays the film. Press 3D again to see mpv's controls.
+- **Other video** is converted to 3D once a runtime and a depth model are chosen in the 3D setup (Settings, Display &
+  Room, 3D setup; see [Settings](settings.md#3d-video)). A depth model estimates how far away each part of the
+  picture is, and Rift Home renders a separate view for each eye. Every picture of the video gets its own depth. It
+  runs on the headset's graphics card, or on a second dedicated card (NVIDIA, AMD or Intel Arc) chosen under 3D setup,
+  Graphics card, through TensorRT, ONNX Runtime or OpenVINO depending on the card. When the card cannot keep up, Rift
+  Home gives the model a smaller picture, so the depth stays in step with the video. Until the setup is complete,
+  pressing 3D names what is missing ("No depth model selected", "No runtime selected", "<runtime> is not available" or
+  "<model> is not downloaded") and where to set it.
 
 3D applies to the window's video. In a browser, that means the video and not the page around it. It stays on until
 you press 3D again or close the window. The depth and look settings are in the 3D setup and take effect while the
@@ -200,7 +207,7 @@ Rift Home comes with three HDR panoramas that surround you in real light: **Twil
 in), **Mountain sunset** and **Night sky**. They are in `/usr/share/rift-home/rooms`.
 
 **Your own rooms.** Put pictures in `~/Pictures/RiftHome`. They show in the "Yours" group at once, and "Add your own"
-opens that folder. Two kinds work:
+opens that folder. Three kinds work:
 
 - a **2:1 panorama** (a full 360-degree picture, twice as wide as it is high) surrounds you;
 - **any other picture** becomes a room in front of you, with its colours all around;
@@ -220,7 +227,8 @@ Rift Home has a virtual keyboard with a US layout, drawn in the room. You type b
 trigger. Shift, Ctrl and Alt work for one key: tap Shift, then the letter. Tap Shift twice for caps lock and a third time
 to turn it off. The Hide key closes it.
 
-- It opens by itself under the window when you click a text field (switch this off under Keyboard in Settings).
+- It opens by itself under the window when you click a text field (switch off "Show when a text field is tapped"
+  under Keyboard in Settings).
 - The dock's Keyboard button, or a controller button set to Keyboard, opens and closes it by hand.
 - Move it like the dock: the trigger on its grab bar, or the grip anywhere on it, and the thumbstick for nearer and
   farther. It opens where you left it.
@@ -237,10 +245,8 @@ All notifications stay in the dock's bell list until you close them. Each has a 
 
 Use the dock's Camera button, or give a controller button the Screenshot action (see [Controllers](controllers.md)).
 The camera saves one picture of your view as a PNG in `~/Pictures/RiftHome/screenshots`, named by the date and
-time (for example `20261108-141503.png`); the dock hides first, and a message in the room says when it is saved. Where
-RiftLinux's runtime takes screenshots, the picture is its own: exactly what the headset shows, the controllers
-included. With an older runtime Rift Home draws it from the same windows and room, 2560 x 1600 pixels, without the
-controllers.
+time (for example `20261108-141503.png`); the dock hides first, and a message in the room says when it is saved. The
+picture is RiftLinux's own: exactly what the headset shows, the controllers included.
 
 ## VR apps and switching between them
 
@@ -249,20 +255,27 @@ a VR app's card to bring it in front of you: the runtime shows that app, and Rif
 use "Switch application" in the Rift panel (the headset's own menu, from the right Oculus button), or end the VR
 app. VR cards have no close button, because the app is not Rift Home's to close.
 
-VR apps you start from Rift Home use RiftLinux's runtime, also inside Steam's container, so Steam VR games started
-from Rift Home need no setup. SteamVR is different: if you start it while Rift Home is running as the login session, Rift
-Home steps aside and gives it the headset, and takes the headset back when SteamVR ends.
+VR apps you start from Rift Home use RiftLinux's runtime, also inside Steam's container. Proton VR games started
+from Rift Home run through xrizer, found the way RiftLinux finds it, so Steam VR games need no setup and no SteamVR
+(see [Apps](apps.md#steam-and-proton-games)). SteamVR is different: if you start it while Rift Home is running as the login session, Rift
+Home steps aside and gives it the headset, and takes the headset back when SteamVR ends. Started from the desktop,
+Rift Home closes and tells the desktop, so you can start it again after you leave SteamVR.
 
 ## Games and game mode
 
 Steam and other X11 apps open as windows like any other (see [Apps](apps.md)). A game that goes full screen takes the
-place in front of you.
+place in front of you. Cinema in its window menu puts the game alone on one large screen with the room dimmed (see
+[Full screen and cinema](#full-screen-and-cinema)).
 
 For a game that expects a gamepad, use **game mode**. Press the dock's game controller button. Your controllers
-become an Xbox-style gamepad for the game, and the rays stop. To leave, hold the left menu button for one second.
-The button map is in [Controllers](controllers.md).
+become an Xbox controller for the game (an Xbox 360 gamepad, as games see it), and the rays stop. To leave, hold the
+left menu button for one second. The button map is in [Controllers](controllers.md#game-mode).
 
 ## Leaving
 
-Open Settings, then Power, then "Leave". Rift Home asks, then closes its apps and ends. From the login-screen session
-you go back to the login screen. From the desktop's menu you go back to the desktop. Window places are kept.
+Open Settings, then Power, and press "Leave" on the "Leave Rift Home" row. Rift Home asks once, then closes its apps
+and ends. From the login-screen session you go back to the login screen. From the desktop's menu you go back to the
+desktop. Window places are kept, and with "Reopen my apps" on, your apps open again next time.
+
+To have Rift Home start when you put the headset on, turn on Settings, Power, Headset, "Start Rift Home when you put
+on the headset".

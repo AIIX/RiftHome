@@ -6,6 +6,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -56,9 +57,30 @@ const DepthModel *depthModelAt(const QString &path);
 enum class Runtime {
     TensorRt, //!< NVIDIA's TensorRT: NVIDIA graphics cards only
     OnnxRuntime, //!< ONNX Runtime: any graphics card its build has a provider for, else the CPU
+    OpenVino, //!< Intel's OpenVINO: Intel graphics cards (Arc)
 };
-QString runtimeId(Runtime runtime); //!< "tensorrt", "onnxruntime": settings' "video3d.runtime"
+QString runtimeId(Runtime runtime); //!< "tensorrt", "onnxruntime", "openvino": settings' "video3d.runtime"
 std::optional<Runtime> runtimeFromId(const QString &id);
+
+/*!
+ * The graphics card the depth model runs on (settings' "video3d.device"): the headset's (the default), or a second
+ * dedicated card (GpuProfile::secondCard: never an integrated one), which leaves the headset's card to the frames.
+ */
+enum class DepthCard {
+    Headset,
+    Second,
+};
+QString depthCardId(DepthCard card); //!< "headset", "second"
+DepthCard depthCardFromId(const QString &id); //!< anything else: the headset's
+/*!
+ * The runtime the depth model uses on a card of PCI vendor @p vendorId: the one chosen when it runs on that card
+ * (TensorRT: NVIDIA's; ONNX Runtime: NVIDIA's through CUDA, AMD's through ROCm or MIGraphX, Intel's through OpenVINO,
+ * as @p onnx's providers say; OpenVINO: Intel's), else the card's own: OpenVINO on an Intel card, TensorRT on an NVIDIA
+ * one when @p tensorRt (installed), ONNX Runtime on others.
+ */
+Runtime runtimeForCard(Runtime chosen, uint32_t vendorId, const QStringList &onnxProviders, bool tensorRt = false);
+//! @p runtime runs on a card of PCI vendor @p vendorId (as runtimeForCard says above).
+bool runsOnCard(Runtime runtime, uint32_t vendorId, const QStringList &onnxProviders);
 
 //! Whether a runtime can be used here, and why not.
 struct RuntimeStatus {
@@ -75,6 +97,8 @@ bool nvidiaGpu();
 RuntimeStatus tensorRtStatus();
 //! ONNX Runtime here: its library, and which graphics providers it has.
 RuntimeStatus onnxRuntimeStatus();
+//! OpenVINO here: its C library (Intel's cards it runs on are found when it starts).
+RuntimeStatus openVinoStatus();
 RuntimeStatus runtimeStatus(Runtime runtime);
 
 /*!
@@ -82,6 +106,18 @@ RuntimeStatus runtimeStatus(Runtime runtime);
  * window offer 3D.
  */
 bool ready(const QJsonObject &video3d);
+
+/*!
+ * What settings' "video3d" still lacks before 2D video is made 3D (all empty when ready()), said for the user: @c title
+ * names it ("No depth model selected", "No runtime selected", "OpenVINO is not available", a model not downloaded),
+ * @c headset says what to do from the headset (where in Settings), @c setup what to do in Settings' 3D setup itself.
+ */
+struct SetupNeed {
+    QString title;
+    QString headset;
+    QString setup;
+};
+SetupNeed setupNeed(const QJsonObject &video3d);
 
 /*!
  * How deep a 2D video is made (settings' "video3d.depth": "low", "moderate", "high"; anything else: moderate, the

@@ -8,6 +8,19 @@
 # Usage: rift-home-start [rift-home options] (rift-home-start.sh in the source tree)
 set -u
 HERE=$(dirname "$(readlink -f "$0")")
+# How Rift Home was started (this script and its options, quoted for a shell where needed), for Settings' "Start Rift
+# Home when you put on the headset": RiftLinux then starts it the same way.
+start_word() {
+	case $1 in
+	'' | *[!A-Za-z0-9_./=:@%+,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+RIFT_HOME_START_COMMAND=$(start_word "$(readlink -f "$0")")
+for word in "$@"; do
+	RIFT_HOME_START_COMMAND="$RIFT_HOME_START_COMMAND $(start_word "$word")"
+done
+export RIFT_HOME_START_COMMAND
 if [ -x "$HERE/../build/rift-home" ] && [ -f "$HERE/../CMakeLists.txt" ]; then
 	ROOT=$(readlink -f "$HERE/..")
 	RUN=$HERE/rift-home-run.sh

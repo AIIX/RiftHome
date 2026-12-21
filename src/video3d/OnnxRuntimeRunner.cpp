@@ -70,8 +70,9 @@ public:
         }
     }
 
-    bool init(const QString &modelPath, QString *error)
+    bool init(const QString &modelPath, const QString &cardPci, QString *error)
     {
+        m_cardPci = cardPci;
         m_api = loadApi(&m_version, error);
         if (!m_api || !ok(m_api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "rift-home-3d", &m_env), error, "its environment")
             || !ok(m_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &m_memory), error, "its memory")) {
@@ -202,8 +203,12 @@ private:
             status = m_api->CreateCUDAProviderOptions(&cuda);
             if (!status) {
                 // The convolution algorithms found quickly, not by trying them all (seconds at the first frame).
+                // The card at its PCI address, CUDA's number for it (CUDA's own order), waiting asleep.
+                const int ordinal = std::max(cudaOrdinal(m_cardPci), 0);
+                cudaBlockingSync(ordinal);
+                const QByteArray device = QByteArray::number(ordinal);
                 const char *keys[] = {"device_id", "cudnn_conv_algo_search"};
-                const char *values[] = {"0", "HEURISTIC"};
+                const char *values[] = {device.constData(), "HEURISTIC"};
                 status = m_api->UpdateCUDAProviderOptions(cuda, keys, values, 2);
                 if (!status) {
                     status = m_api->SessionOptionsAppendExecutionProvider_CUDA_V2(options, cuda);
@@ -211,11 +216,13 @@ private:
                 m_api->ReleaseCUDAProviderOptions(cuda);
             }
         } else if (provider == QLatin1String("MIGraphX")) {
-            OrtMIGraphXProviderOptions migraphx{}; // all off, device 0 (older ONNX Runtimes read fewer fields, all zero)
+            OrtMIGraphXProviderOptions migraphx{}; // all off (older ONNX Runtimes read fewer fields, all zero)
+            migraphx.device_id = std::max(hipOrdinal(m_cardPci), 0); // the card at its PCI address, HIP's number for it
             migraphx.migraphx_mem_limit = SIZE_MAX;
             status = m_api->SessionOptionsAppendExecutionProvider_MIGraphX(options, &migraphx);
         } else if (provider == QLatin1String("ROCm")) {
-            OrtROCMProviderOptions rocm; // its defaults: device 0
+            OrtROCMProviderOptions rocm; // its defaults, on the card at its PCI address (HIP's number for it)
+            rocm.device_id = std::max(hipOrdinal(m_cardPci), 0);
             status = m_api->SessionOptionsAppendExecutionProvider_ROCM(options, &rocm);
         } else if (provider == QLatin1String("OpenVINO")) {
             const char *keys[] = {"device_type"};
@@ -351,15 +358,16 @@ private:
     ONNXTensorElementDataType m_outputType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     QString m_version;
     QString m_provider; //!< the graphics card's provider used; empty: the CPU
+    QString m_cardPci; //!< the card's PCI address (empty: the provider's first)
     std::vector<qfloat16> m_half;
 };
 
 } // namespace
 
-std::unique_ptr<DepthRunner> createOnnxRuntimeRunner(const QString &modelPath, QString *error)
+std::unique_ptr<DepthRunner> createOnnxRuntimeRunner(const QString &modelPath, const QString &cardPci, QString *error)
 {
     auto runner = std::make_unique<OnnxRuntimeRunner>();
-    if (!runner->init(modelPath, error)) {
+    if (!runner->init(modelPath, cardPci, error)) {
         return nullptr;
     }
     return runner;

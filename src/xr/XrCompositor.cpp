@@ -28,6 +28,7 @@
 #include "xr/LiveSurround.hpp"
 #include "xr/XrInput.hpp"
 #include "video3d/DepthWorker.hpp"
+#include "video3d/Recorder.hpp"
 
 #include <time.h>
 #include <vulkan/vulkan.h>
@@ -53,6 +54,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QScopeGuard>
 #include <QThreadPool>
 #include <QTime>
 
@@ -68,6 +70,7 @@
 
 #include <QFloat16>
 
+#include <pthread.h>
 #include <algorithm>
 #include <future>
 #include <array>
@@ -283,19 +286,36 @@ struct WarpParams {
     int32_t copySize[2];
     int32_t shiftSize[2];
     float share; //!< of the shift, this eye's: -0.5 the left eye, 0.5 the right
+    int32_t mode; //!< 0: the picture's pixels to where their depth sends them (the eye's keys); 1: the eye's pixels; 2: the guide
+    int32_t film[4]; //!< the film's box in the depth's pixels (left, top, right, bottom, inclusive): no shift outside it
+    int32_t view[4]; //!< the picture as a part of a larger one (a recording's replay of a crop): origin, its size; 0: itself
+    int32_t debug; //!< the shader's diagnostics into its Debug buffer (0: none)
+    int32_t pad[3];
+    int32_t debugRect[4]; //!< where (x, y, width, height in the picture's pixels)
 };
+static_assert(sizeof(WarpParams) == 96, "video3d_warp.comp's push constants");
 const uint32_t kVideo3dProbeRgba8[] =
 #include "video3d_probe_rgba8.spv.h"
     ;
 const uint32_t kVideo3dProbeRgba16f[] =
 #include "video3d_probe_rgba16f.spv.h"
     ;
+// Rift Home 0.1.2's warp (each eye pixel's colour from along its row, at the shift there, enlarged bilinearly), with
+// Video3d::ClassicParallax's shift.
 const uint32_t kVideo3dWarpRgba8[] =
-#include "video3d_warp_rgba8.spv.h"
+#include "video3d_warp_classic_rgba8.spv.h"
     ;
 const uint32_t kVideo3dWarpRgba16f[] =
-#include "video3d_warp_rgba16f.spv.h"
+#include "video3d_warp_classic_rgba16f.spv.h"
     ;
+//! video3d_warp_classic.comp's push constants.
+struct ClassicWarpParams {
+    int32_t pictureSize[2];
+    int32_t copySize[2];
+    int32_t shiftSize[2];
+    float share; //!< of the shift, this eye's: -0.5 the left eye, 0.5 the right
+};
+static_assert(sizeof(ClassicWarpParams) == 28, "video3d_warp_classic.comp's push constants");
 
 /*!
  * A live room's camera's place on the headset (liveRoom.cameraOffset: [x, y, z], metres in the head's axes: x right, y up,
@@ -469,6 +489,13 @@ constexpr uint64_t kNoteCardLayer = ~0ull - 13; //!< the newest notification's c
 constexpr uint64_t kNoteListLayer = ~0ull - 14; //!< the dock's list of notifications
 constexpr uint64_t kDragLayer = ~0ull - 15; //!< what a drag and drop carries, beside the cursor
 constexpr size_t kMaxBlurredLayers = 4; //!< the runtime's backdrop blur, per view
+//! New swapchains a frame, at most (each costs the runtime 1-14 ms; Home opening asked for 10-12 at once and its frame
+//! took 20-35 ms; a 4K HDR video starting in a browser asked for 9 within seconds, two a frame took 19 ms; a window
+//! opening with all of its own in one frame made a 45 ms frame and skipped refreshes): the others wait a frame.
+constexpr int kNewSwapchainsAFrame = 1;
+//! Layers set up a frame, at most: a new swapchain or a spare taken, each with its own pass image (a window reopened
+//! with its frame took 11 spares in two frames, 12.9 ms of image allocation in one frame): the others wait a frame.
+constexpr int kLayerSetupsAFrame = 2;
 constexpr uint64_t kHintLayer = ~0ull - 16; //!< a short message in front of the user (game mode's way out)
 constexpr uint64_t kLensTestLayer = ~0ull - 17; //!< the lens test's picture (Settings), shown to each eye on its axis
 constexpr uint64_t kLiveRoomLayer = ~0ull - 18; //!< a live room's newest picture (experimental)
@@ -498,18 +525,14 @@ constexpr float kKeyboardBarWidth = 0.18f; //!< metres: the keyboard's grab bar,
 constexpr float kKeyboardBarGap = 0.022f;
 //! The window frame's layers: kChromeBase - windowId * 16 - part.
 constexpr uint64_t kChromeBase = ~0ull - 1024;
+//! The controls that show together are one layer each (a strip; one layer each, the runtime's work went up with the
+//! count: a window pointed at had 13): the menu (frosted), the top, the side and the bottom; the rest come and go.
 enum ChromePart {
     kMenuPart,
     kLabelPart,
-    kTiltPart,
-    kGrabPart,
-    kScalePart,
-    kResetPart,
-    kCurvePart, //!< the curvature slider's track
-    kKnobPart, //!< its knob
-    kFlatPart, //!< the dot at its right end
-    kResizePart, //!< the resize button, top-right
-    kLockPart, //!< the padlock at the curvature slider's left end
+    kTopStrip, //!< the padlock, the curvature slider (track, knob, flat dot), the resize button
+    kSideStrip, //!< the tilt bar and its reset dot
+    kBottomStrip, //!< the grab bar and the scale handle
     kStatsPart, //!< the window's numbers above the resize button
     kAspectPart, //!< cinema mode's row of shapes under the screen
     kChromeParts,
@@ -878,6 +901,7 @@ public:
         , m_kept(kept)
     {
         m_thread = std::thread([this] {
+            pthread_setname_np(pthread_self(), "rh-import"); // (top and nvtop name it)
             work();
         });
     }
@@ -1078,6 +1102,7 @@ public:
     FileWriter()
     {
         m_thread = std::thread([this] {
+            pthread_setname_np(pthread_self(), "rh-files"); // (top and nvtop name it)
             work();
         });
     }
@@ -1186,6 +1211,21 @@ struct XrCompositor::Impl {
     bool hdrExtension = false;
     bool blurLayers = false; //!< XR_MNDX_composition_layer_backdrop_blur (RiftLinux's frosted glass)
     bool timespecTime = false; //!< XR_KHR_convert_timespec_time: the runtime's times on the monotonic clock
+    bool presenceExtension = false; //!< XR_EXT_user_presence: whether the headset is worn
+    bool presenceSupported = false; //!< and the headset says so (its wear sensor)
+    bool everWorn = false; //!< worn since Rift Home started
+    /*!
+     * Started by RiftLinux because the headset was picked up (RIFTLINUX_AUTOSTART_REASON "picked up"), not put on within
+     * kPickedUpWait of the session's start: Rift Home closes again (as SteamVR does). Only where the headset says
+     * whether it is worn.
+     */
+    static constexpr std::chrono::seconds kPickedUpWait{120};
+    std::optional<Clock::time_point> sessionStart;
+    bool pickedUpUnworn() const
+    {
+        static const bool pickedUp = qEnvironmentVariable("RIFTLINUX_AUTOSTART_REASON") == QLatin1String("picked up");
+        return pickedUp && presenceSupported && !everWorn && sessionStart && Clock::now() - *sessionStart > kPickedUpWait;
+    }
     PFN_xrConvertTimeToTimespecTimeKHR timeToTimespec = nullptr;
     PFN_xrConvertTimespecTimeToTimeKHR timespecToTime = nullptr;
     //! @p time (the steady clock's, the monotonic one) as the runtime's, where the runtime converts it.
@@ -1224,6 +1264,26 @@ struct XrCompositor::Impl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    // Windows' 3D eyes: their own command buffer, fence and descriptor sets, sent after the copies and not waited for
+    // (they read only Rift Home's own images; the runtime waits for this queue's work at the frame's end). The next
+    // frame waits for them before it records or frees anything (normally done long before).
+    VkCommandBuffer eyeCmd = VK_NULL_HANDLE;
+    VkFence eyeFence = VK_NULL_HANDLE;
+    VkDescriptorPool eyeDescriptorPool = VK_NULL_HANDLE;
+    bool eyeWorkPending = false;
+    std::vector<VkImageView> eyeViews; //!< the eyes' work's image views, destroyed once it is done
+    double eyeWaitSum = 0.0; //!< (10 s) the frames' waits for the last frame's eyes
+    double eyeWaitMost = 0.0;
+    int eyeWaits = 0;
+    // The eyes' work on the card itself (two timestamps around it), for the log every 10 s.
+    VkQueryPool eyeQueries = VK_NULL_HANDLE;
+    float timestampPeriod = 0.0f; //!< nanoseconds a timestamp tick
+    uint64_t timestampMask = 0;
+    bool eyeTimed = false; //!< the last eyes' work wrote its timestamps
+    double eyeGpuSum = 0.0;
+    double eyeGpuMost = 0.0;
+    int eyeGpuCount = 0;
+    void waitEyeWork();
     VkPhysicalDeviceMemoryProperties memoryProperties{};
     bool dmabufImport = false;
     bool queueFamilyForeign = false;
@@ -1250,6 +1310,9 @@ struct XrCompositor::Impl {
     VkPipeline probeRgba16f = VK_NULL_HANDLE;
     VkDescriptorSetLayout warpSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout warpPipelineLayout = VK_NULL_HANDLE;
+    //! The warp's Debug binding while its diagnostics are off (nothing writes it).
+    VkBuffer warpDebugNone = VK_NULL_HANDLE;
+    VkDeviceMemory warpDebugNoneMemory = VK_NULL_HANDLE;
     VkPipeline warpRgba8 = VK_NULL_HANDLE;
     VkPipeline warpRgba16f = VK_NULL_HANDLE;
     bool video3dPipelines = false;
@@ -1271,9 +1334,34 @@ struct XrCompositor::Impl {
         int pictureHeight = 0;
         uint32_t copyWidth = 0; //!< the picture and the column and row repeating its edge
         uint32_t copyHeight = 0;
-        uint64_t id = 0; //!< its probe's; 0: none
+        // The eyes: the window's picture as shown when it was kept (SurfaceLayer::level's copy), made from the full-size
+        // eye (the warp's) as the window's own copy is made from its full-size picture (resample.comp).
+        uint32_t eyeWidth = 0; //!< each eye's swapchain: the shown copy (its picture, and the edge column and row)
+        uint32_t eyeHeight = 0;
+        int shownWidth = 0; //!< its picture's size in it
+        int shownHeight = 0;
+        int scaleMode = -1; //!< -1 the full size (the warp writes the eye), 0 smaller (area filter), 1 twice as big
+        uint32_t encoding = 0; //!< DownsampleParams::encoding
+        uint32_t edges = 0; //!< DownsampleParams::edges
+        float sharpen = 0.0f; //!< DownsampleParams::sharpen
+        uint64_t id = 0; //!< kept pictures in order; 0: none
+        uint64_t probeId = 0; //!< its own probe's (its depth's id); 0: not probed
         uint64_t frame = 0; //!< when it was kept (video3dFrame)
         bool shown = false; //!< its eyes made
+    };
+    //! A swapchain made off the frame thread (ensureSwapchain, recordEyes): what came of it.
+    struct MadeSwapchain {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        std::vector<VkImage> images;
+        bool ok = false;
+        double ms = 0.0;
+    };
+    //! An image made off the frame thread (a new layer's pass image, an eye's full-size picture).
+    struct PendingPassImage {
+        VkFormat storage = VK_FORMAT_UNDEFINED;
+        int width = 0;
+        int height = 0;
+        std::future<std::pair<VkImage, VkDeviceMemory>> made;
     };
     //! One eye's picture of a window's 2D video made 3D: its swapchain, and the image the warp pass writes.
     struct EyePicture {
@@ -1288,22 +1376,62 @@ struct XrCompositor::Impl {
         int width = 0;
         int height = 0;
         bool direct = false; //!< the warp writes its swapchain's images themselves (no image of its own, no copy)
+        //! A new swapchain being made off the frame thread (the old one shown until both eyes' are ready).
+        std::future<MadeSwapchain> making;
+        int makingWidth = 0;
+        int makingHeight = 0;
+        VkFormat makingFormat = VK_FORMAT_UNDEFINED;
+        bool makingDirect = false;
+        PendingPassImage makingFull; //!< its full-size picture being made off the frame thread
+        // The eye at the picture's full size (the warp's, when the window shows a smaller or larger copy of it).
+        VkImage full = VK_NULL_HANDLE;
+        VkDeviceMemory fullMemory = VK_NULL_HANDLE;
+        VkFormat fullStorage = VK_FORMAT_UNDEFINED;
+        int fullWidth = 0;
+        int fullHeight = 0;
+        // The warp's keys (video3d_warp.comp): for each pixel of the picture, the nearest of its pixels that landed there.
+        VkBuffer keys = VK_NULL_HANDLE;
+        VkDeviceMemory keysMemory = VK_NULL_HANDLE;
+        VkDeviceSize keysSize = 0;
     };
     //! The runtime refused swapchains the warp may write (unordered access): the eyes go through images of their own.
     bool eyesDirectRefused = false;
     struct Video3dWindow {
         std::unique_ptr<Video3d::DepthWorker> worker;
+        // Its stream and its pictures' sources (the recording, Video3d::Recorder): a new generation each reset (another
+        // video, a new size, the worker made again); each copy of its surface's picture a new source, the same id for
+        // its probe, its kept picture and its depth.
+        int windowId = 0;
+        uint32_t generation = 0;
+        uint64_t sources = 0;
+        uint64_t eyesColour = 0; //!< the pair in the eyes' swapchains: its colour's source
+        uint64_t eyesDepth = 0; //!< and its depth's
+        Video3d::StreamId stream() const
+        {
+            return {windowId, generation};
+        }
         QString runtime; //!< the settings' when it was made (others: made again)
         QString model;
+        QString cardPci;
         uint64_t surface = 0; //!< the window's largest surface: the one shown in 3D
+        //! The window's other surfaces, back to front (a page around its video, captions, a player's controls): shown
+        //! whole to both eyes over it (a recording's bursts copy their pictures).
+        std::vector<uint64_t> others;
+        bool filmTold = false; //!< its app told it shows a 3D film (PointerEvent::Type::Film3d: mpv hides what it draws over it)
         int pictureWidth = 0; //!< its picture's size (another: another video, its kind decided again)
         int pictureHeight = 0;
-        HostBuffer probe; //!< the picture made small (probeSize), read back after the frame's copies
-        QSize probeSize;
+        //! A probe: the picture made small, read back after the frame's copies. Three, so two pictures in one frame (a
+        //! 60 a second video on a 90 a second headset now and then) each get theirs, not the second only.
+        struct ProbeSlot {
+            HostBuffer buffer;
+            QSize size;
+            uint64_t id = 0;
+            bool pending = false; //!< recorded this frame, to be read back and sent to the worker
+        };
+        std::array<ProbeSlot, 3> probeSlots;
+        QSize probeSize; //!< the newest probe's size
         bool probed = false; //!< this frame's copies made one
-        uint64_t probes = 0;
         Clock::time_point probedAt; //!< the last probe's (at most one every kProbeEvery)
-        uint64_t keptSeq = 0; //!< kept pictures in order
         HostBuffer shift; //!< the shift between the eyes (shiftSize), the worker's newest
         QSize shiftSize;
         bool hasShift = false;
@@ -1322,13 +1450,27 @@ struct XrCompositor::Impl {
         bool cpuHinted = false;
         int eyePairs = 0; //!< eyes' pictures made (RIFT_HOME_TEST_VIDEO3D_DUMP)
         std::vector<float> lastDepth; //!< RIFT_HOME_TEST_VIDEO3D_DUMP: the newest depth's nearness (shiftSize)
+        std::vector<float> lastShift; //!< and its shift (a share of the width; below 0: in front of the window)
+        QRect lastRegion; //!< and its video's box (the depth's pixels)
+        QRect shiftRegion; //!< the newest depth's film box (the depth's pixels): the warp shifts nothing outside it
+        uint64_t shiftId = 0; //!< the newest depth's probe (the picture it is of)
+        // The warp's guide (video3d_warp.comp mode 2): each depth pixel's mean colour, for enlarging the depth along the
+        // picture's own edges.
+        VkBuffer guide = VK_NULL_HANDLE;
+        VkDeviceMemory guideMemory = VK_NULL_HANDLE;
+        VkDeviceSize guideSize = 0;
         // In the log every 10 s: its pictures kept, the pairs shown, the depths come, the model's time for them.
         int keptNow = 0;
         int pairsNow = 0;
+        int ownDepthNow = 0; //!< of the pairs, those made with their picture's own depth
         int depthsNow = 0;
         double depthMsNow = 0.0;
         double modelMsNow = 0.0;
         double shiftMsNow = 0.0;
+        double cpuMsNow = 0.0; //!< the depth worker's CPU time on them (both its threads)
+        double shiftChangeNow = 0.0; //!< their shifts' movement from the picture before (Depth::shiftChange), summed
+        double shiftChangeOverNow = 0.0;
+        int shiftChangesNow = 0;
     };
     Clock::time_point video3dStatsAt = Clock::now();
     //! The frame's wait for its copies on the card (3D windows' 2D pictures shown): while a model ran on it, or not.
@@ -1355,6 +1497,44 @@ struct XrCompositor::Impl {
     };
     GpuWait waitWithModel, waitWithoutModel;
     std::map<int, Video3dWindow> video3dWindows; //!< by window
+    //! RIFT_HOME_VIDEO3D_RECORD=<folder>: each picture's way through the 3D pipeline recorded (none: off). Made with the
+    //! first window in 3D (not with the compositor: a run without 3D records nothing, and the compositor made anew at
+    //! shutdown does not start another recording).
+    std::shared_ptr<Video3d::Recorder> video3dRecorder;
+    bool video3dRecorderLooked = false;
+    /*!
+     * RIFT_HOME_VIDEO3D_RECORD_BURST=<pairs>: in the recording's data window, that many consecutive pairs of eyes recorded
+     * from the card: the picture over a crop with a margin around it, the warp's decisions over the crop (its
+     * diagnostics), both eyes over the crop at the warp's size, both eyes whole at the shown size, and the shift it
+     * read. The crop: RIFT_HOME_VIDEO3D_RECORD_CROP=x,y,width,height in the warp's picture's pixels (default its middle
+     * 512 x 512). Copied on the eyes' own command buffer, handed to the recording once their fence has signalled.
+     */
+    struct BurstPart {
+        QByteArray name;
+        HostBuffer buffer;
+        Video3d::Recorder::GridType type = Video3d::Recorder::GridType::U8;
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+    };
+    struct BurstCapture {
+        Video3d::StreamId stream;
+        uint64_t colour = 0;
+        bool complete = false; //!< every part recorded (else freed unwritten)
+        std::vector<BurstPart> parts;
+    };
+    std::vector<BurstCapture> burstsPending;
+    int burstLeft = 0;
+    bool burstArmed = true;
+    //! A burst's buffers the recording has written (from where they were: nothing big copied on the frame thread), to
+    //! be freed by the frame thread. Shared: the recording's thread hands them back.
+    struct BurstReturns {
+        std::mutex mutex;
+        std::vector<HostBuffer> written;
+    };
+    std::shared_ptr<BurstReturns> burstReturns = std::make_shared<BurstReturns>();
+    //! A reset of @p w's stream (@p reason: 1 another picture size, 2 the worker made again): its next generation.
+    void newVideo3dStream(int windowId, Video3dWindow &w, int reason);
     //! When each surface got its new pictures, the last 2 s (3D set up): a window's video is the surface that has the
     //! most (a browser's video over its page).
     std::map<uint64_t, std::deque<Clock::time_point>> surfacePictures;
@@ -1376,15 +1556,21 @@ struct XrCompositor::Impl {
     //! RIFT_HOME_TEST_VIDEO3D_DUMP_EVERY=<seconds>: a dump every so often (the depth with it), else once.
     Clock::time_point dumpNext;
     std::vector<float> dumpDepth; //!< the depth the eyes were made with (its nearness), dumpDepthSize
+    std::vector<float> dumpShift; //!< its shift
+    QRect dumpRegion; //!< its video's box
     QSize dumpDepthSize;
     Clock::time_point lastFrameStart; //!< RIFT_HOME_LOG_FRAME_GAPS
-    bool createHostBuffer(VkDeviceSize size, HostBuffer &buffer);
+    //! A buffer the CPU sees, mapped; @p readBack: the CPU reads it (readBackMemoryType), else writes it for the card.
+    bool createHostBuffer(VkDeviceSize size, HostBuffer &buffer, bool readBack = false);
+    //! A storage buffer in the card's own memory (cleared with vkCmdFillBuffer: transfer destination too).
+    bool createDeviceBuffer(VkDeviceSize size, VkBuffer &buffer, VkDeviceMemory &memory);
     void freeHostBuffer(HostBuffer &buffer);
     //! At a frame's start: the windows with 3D on (their workers, made or ended), the workers' newest shifts into their
     //! buffers, what the pictures are (a 3D film's halves to the windows), the hints.
-    void updateVideo3d(const LayerBridge::Frame &taken);
+    void updateVideo3d(LayerBridge &bridge, const LayerBridge::Frame &taken);
     //! After recordShow for a surface: a 3D window's probe, and its right eye's picture (into @p acquired's swapchains).
-    void recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, std::vector<XrSwapchain> &acquired);
+    //! @p buffer: the buffer just copied; none: the same picture shown again at another level (refiltered).
+    void recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, const BufferHandoff *buffer, std::vector<XrSwapchain> &acquired);
     //! After the frame's copies: the probes to the workers.
     void readVideo3dProbes();
     //! A video's picture: HDR, YUV, or 10-bit or float (a browser's page and controls are 8-bit RGB, and can repaint as
@@ -1483,6 +1669,60 @@ struct XrCompositor::Impl {
     std::vector<SpareSwapchain> spareSwapchains; //!< oldest first
     static constexpr size_t kSpareSwapchains = 24;
     static constexpr double kSpareMegabytes = 768.0;
+    /*!
+     * A layer's own images kept a while after it went (destroyLayer): its pass image, and the picture of a shared-memory
+     * one (Rift Home's art, a CPU-drawn app). A new layer of that kind, format and size (a pass image up to 2.25 times the
+     * area, when the whole picture is shown) takes them instead of allocating on the frame thread: a window opened again
+     * spent 6-9 ms a frame on its images.
+     */
+    struct SpareImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        bool pass = false; //!< a pass image (else a shared-memory picture)
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        int width = 0;
+        int height = 0;
+        Clock::time_point since;
+        double megabytes() const
+        {
+            return (format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8.0 : 4.0) * width * height / 1e6;
+        }
+    };
+    std::vector<SpareImage> spareImages; //!< oldest first
+    static constexpr std::chrono::seconds kSpareImagesKept{60};
+    static constexpr double kSpareImageMegabytes = 400.0;
+    int imagesReused = 0; //!< taken from spareImages in the last 10 s
+    //! A spare image as described above into @p image, @p memory (its size in @p width, @p height); false: none fits.
+    bool takeSpareImage(bool pass, VkFormat format, int &width, int &height, bool larger, VkImage &image, VkDeviceMemory &memory)
+    {
+        auto best = spareImages.end();
+        for (auto it = spareImages.begin(); it != spareImages.end(); ++it) {
+            const bool fits = it->pass == pass && it->format == format
+                && ((it->width == width && it->height == height)
+                    || (larger && it->width >= width && it->height >= height && double(it->width) * it->height <= 2.25 * double(width) * height));
+            if (fits && (best == spareImages.end() || double(it->width) * it->height < double(best->width) * best->height)) {
+                best = it;
+            }
+        }
+        if (best == spareImages.end()) {
+            return false;
+        }
+        image = best->image;
+        memory = best->memory;
+        width = best->width;
+        height = best->height;
+        spareImages.erase(best);
+        ++imagesReused;
+        return true;
+    }
+    void spareImage(bool pass, VkFormat format, int width, int height, VkImage image, VkDeviceMemory memory)
+    {
+        if (image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && width > 0 && height > 0) {
+            spareImages.push_back({image, memory, pass, format, width, height, Clock::now()});
+        } else {
+            freeImageLater(image, memory);
+        }
+    }
     static constexpr std::chrono::seconds kSpareKept{60};
     static constexpr double kSmallSpareMegabytes = 32.0;
     static constexpr std::chrono::seconds kSmallSpareKept{600};
@@ -1716,8 +1956,8 @@ struct XrCompositor::Impl {
         Spatial::FrameControl hovered = Spatial::FrameControl::None;
         std::optional<FrameArt::Menu> menuArt;
         QString labelArt;
-        std::optional<std::pair<int, int>> tiltArt, grabArt, scaleArt, resetArt, curveArt, knobArt, flatArt, resizeArt; //!< (quantised size, state)
-        std::optional<std::pair<bool, int>> lockArt; //!< (locked, state)
+        std::optional<FrameArt::Strip> topArt, sideArt, bottomArt; //!< the strips as painted last
+        Spatial::FrameRect topStrip, sideStrip, bottomStrip; //!< their places (window-local metres)
         uint64_t mainSurface = 0; //!< its largest surface (a player's video): what its numbers describe
         QStringList statsArt;
         std::optional<std::tuple<int, int, int, int, QString>> aspectArt; //!< (lit, colours lit, hovered, pressed, Original's ratio)
@@ -1782,8 +2022,9 @@ struct XrCompositor::Impl {
         const auto within = [](float value, int start, float largest) {
             return int(std::lround(std::clamp(value, std::max(320.0f, start * 0.25f), std::min(largest, start * 4.0f))));
         };
-        return {within(resizeDrag->startWidth + 2.0f * dx * perMetre, resizeDrag->startWidth, cinema ? 7680.0f : 3840.0f),
-                within(resizeDrag->startHeight + 2.0f * dy * perMetre, resizeDrag->startHeight, cinema ? 4320.0f : 3840.0f)};
+        // (A window shown larger for its 3D film: its pixels that much fewer a metre.)
+        return {within(resizeDrag->startWidth + 2.0f * dx * perMetre / placed->second.stretchX, resizeDrag->startWidth, cinema ? 7680.0f : 3840.0f),
+                within(resizeDrag->startHeight + 2.0f * dy * perMetre / placed->second.stretchY, resizeDrag->startHeight, cinema ? 4320.0f : 3840.0f)};
     }
     Spatial::FrameControl hapticControl[2] = {Spatial::FrameControl::None, Spatial::FrameControl::None};
     //! The resize button acts on a window that is not fullscreen, and on the cinema screen (not an X11 app's: its
@@ -1877,6 +2118,7 @@ struct XrCompositor::Impl {
         ArtPainter()
         {
             pool.setMaxThreadCount(1);
+            pool.setObjectName(QStringLiteral("rh-art")); // (its thread's name: top and nvtop show it)
         }
         std::mutex mutex;
         std::map<uint64_t, uint64_t> latest; //!< layer: its newest request still being painted (none once done)
@@ -1887,7 +2129,11 @@ struct XrCompositor::Impl {
     std::unique_ptr<ArtPainter> artPainter = std::make_unique<ArtPainter>();
     //! Screenshots are drawn here, off the frame thread; shutdown waits for one still being drawn (it maps the read-backs'
     //! memory and hands their freeing back to this compositor).
-    std::unique_ptr<QThreadPool> screenshotPool = std::make_unique<QThreadPool>();
+    std::unique_ptr<QThreadPool> screenshotPool = [] {
+        auto pool = std::make_unique<QThreadPool>();
+        pool->setObjectName(QStringLiteral("rh-shot")); // (its threads' name)
+        return pool;
+    }();
     //! A screenshot just written, for the frame loop to say so (set on the screenshot pool).
     struct SavedShot {
         std::mutex mutex;
@@ -2232,6 +2478,7 @@ struct XrCompositor::Impl {
         }
     };
     StageTime workTime, copyTime, copyWaitTime, controllerTime, endTime, otherTime;
+    double eyeWaitLast = 0.0; //!< this frame's wait for the last frame's 3D eyes on the card (waitEyeWork)
     // Inside the copies, a frame's total of each: layers destroyed (their swapchains), waits for swapchain images, dmabuf
     // imports, and recording the passes (imports included).
     StageTime destroyTime, imageWaitTime, importTime, recordTime, finishTime; // finish: images released, imports freed
@@ -2239,6 +2486,9 @@ struct XrCompositor::Impl {
     double frameImportMs = 0.0;
     StageTime swapchainTime; //!< each xrCreateSwapchain (a layer new or of another size): sum and most, and how many
     int swapchainCount = 0;
+    int frameSwapchainsStart = 0; //!< swapchainCount when this frame began (its budget: kNewSwapchainsAFrame)
+    int frameLayerSetups = 0; //!< layers set up this frame (budget: kLayerSetupsAFrame)
+    std::vector<uint64_t> shmImagesGone; //!< surfaces whose kept shm picture went (destroyLayer): told to the bridge at the copies
     int slowFrames = 0; //!< frames whose own work took more than 9 ms (of the 11.1 a frame has)
     size_t lastLayerCount = 0;
     Clock::time_point statsSince = Clock::now();
@@ -2266,6 +2516,18 @@ struct XrCompositor::Impl {
         }
         return -1;
     }
+    /*!
+     * Memory the CPU reads a whole picture from once the card copied it there (screenshots, layer dumps): cached in the
+     * CPU's caches where the card has such (NVIDIA's first host memory is uncached, write-combined: fast to write, but
+     * each plain read of it goes to the memory itself; a screenshot took about 14 s, now 1), else the first the CPU sees.
+     * (Not the probes: readVideo3dProbes.)
+     */
+    int32_t readBackMemoryType(uint32_t bits) const
+    {
+        const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const int32_t cached = memoryType(bits, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        return cached >= 0 ? cached : memoryType(bits, host);
+    }
 
     template<typename F>
     F proc(const char *name) const
@@ -2280,7 +2542,26 @@ struct XrCompositor::Impl {
     void pollEvents(bool &exit);
     void frame(LayerBridge &bridge, const Options &options);
     //! @p passWidth x @p passHeight: the pass image's size, the whole buffer's (the picture a crop of it); 0: the picture's.
-    bool ensureSwapchain(SurfaceLayer &layer, const Target &target, int width, int height, int passWidth = 0, int passHeight = 0);
+    //! @p apart: a new layer's swapchain and pass image may be made off the frame thread (its client sends a picture every
+    //! frame: a video); false returned meanwhile with swapchainPending set (the caller keeps its buffer for the next frame).
+    bool ensureSwapchain(SurfaceLayer &layer, const Target &target, int width, int height, int passWidth = 0, int passHeight = 0, bool apart = false);
+    bool swapchainPending = false;
+    /*!
+     * A new layer's swapchain made off the frame thread (a 4K one held the frame 10-20 ms: the runtime's images imported
+     * into this device): the layer shows from the frame it is ready; until then the surface it replaces stays shown
+     * (holdReplacedSurfaces). Ones whose layer went first are kept as spares when ready.
+     */
+    struct PendingSwapchain {
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::future<MadeSwapchain> made;
+    };
+    std::unordered_map<const SurfaceLayer *, PendingSwapchain> pendingSwapchains;
+    std::vector<PendingSwapchain> orphanSwapchains; //!< their layer gone before they were ready
+    std::unordered_map<const SurfaceLayer *, PendingPassImage> pendingPassImages;
+    std::vector<PendingPassImage> orphanPassImages; //!< freed once made
+    void collectOrphanSwapchains(bool wait);
     //! @p layer's swapchain takes a picture of @p width x @p height (at its level) as it is: no new one needed.
     bool swapchainFits(const SurfaceLayer &layer, VkFormat format, int width, int height) const;
     /*!
@@ -2300,6 +2581,15 @@ struct XrCompositor::Impl {
     void destroyLayer(uint64_t id);
     bool createWindowPass();
     bool createImage(VkFormat format, int width, int height, VkImageUsageFlags usage, VkImage &image, VkDeviceMemory &memory);
+    bool createImageNow(VkFormat format, int width, int height, VkImageUsageFlags usage, VkImage &image, VkDeviceMemory &memory);
+    double frameImageMs = 0.0; //!< this frame's image creation (pass images, filtered copies, eyes), for the copies' parts
+    int imagesMade = 0; //!< in the last 10 s
+    // Client shm pictures uploaded (10 s): how many, how many as only their changed part, MB sent and MB had all been sent.
+    int shmPictures = 0;
+    int shmParts = 0;
+    double shmSentMegabytes = 0.0;
+    double shmWholeMegabytes = 0.0;
+    StageTime imageMakeTime;
     //! @p planes from @p firstPlane (all: -1) as one image of @p width x @p height (0: the buffer's).
     bool importDmabuf(const BufferHandoff &buffer, VkFormat format, int firstPlane, int planes, int width, int height, VkImage &image,
                       VkDeviceMemory &memory);
@@ -2427,6 +2717,7 @@ bool XrCompositor::Impl::init()
         colorScaleLayers |= std::strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME) == 0;
         blurLayers |= std::strcmp(p.extensionName, XR_MNDX_COMPOSITION_LAYER_BACKDROP_BLUR_EXTENSION_NAME) == 0;
         timespecTime |= std::strcmp(p.extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME) == 0;
+        presenceExtension |= std::strcmp(p.extensionName, XR_EXT_USER_PRESENCE_EXTENSION_NAME) == 0;
     }
     if (!vulkan2) {
         qCWarning(lcXr) << "the OpenXR runtime has no XR_KHR_vulkan_enable2 (is XR_RUNTIME_JSON RiftLinux's runtime?)";
@@ -2447,6 +2738,9 @@ bool XrCompositor::Impl::init()
     }
     if (timespecTime) {
         extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME); // a live room's head poses at their own moments
+    }
+    if (presenceExtension) {
+        extensions.push_back(XR_EXT_USER_PRESENCE_EXTENSION_NAME); // (a start because the headset was picked up: kPickedUpWait)
     }
     if (blurLayers) {
         extensions.push_back(XR_MNDX_COMPOSITION_LAYER_BACKDROP_BLUR_EXTENSION_NAME);
@@ -2473,10 +2767,16 @@ bool XrCompositor::Impl::init()
         return false;
     }
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemUserPresencePropertiesEXT presence{XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT};
+    if (presenceExtension) {
+        sp.next = &presence;
+    }
     xrGetSystemProperties(instance, system, &sp);
+    presenceSupported = presenceExtension && presence.supportsUserPresence;
     maxLayers = sp.graphicsProperties.maxLayerCount;
     qCInfo(lcXr).noquote() << "runtime" << ip.runtimeName << "| system" << sp.systemName << "| max layers" << maxLayers
-                           << "| HDR layer descriptions (XR_MNDX_composition_layer_hdr):" << (hdrExtension ? "yes" : "NO");
+                           << "| HDR layer descriptions (XR_MNDX_composition_layer_hdr):" << (hdrExtension ? "yes" : "NO")
+                           << "| worn or not (XR_EXT_user_presence):" << (presenceSupported ? "yes" : "no");
 
     if (timespecTime) {
         timeToTimespec = proc<PFN_xrConvertTimeToTimespecTimeKHR>("xrConvertTimeToTimespecTimeKHR");
@@ -2518,6 +2818,38 @@ bool XrCompositor::Impl::init()
     VkPhysicalDeviceProperties pp{};
     vkGetPhysicalDeviceProperties(physical, &pp);
     vkGetPhysicalDeviceMemoryProperties(physical, &memoryProperties);
+    // The runtime's card is the headset's: its PCI address kept for the next start (GpuProfile reads it: the CV1 shows
+    // its display only once a runtime wakes it), and a different card than Rift Home's said so.
+    {
+        uint32_t extensionCount = 0;
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr);
+        std::vector<VkExtensionProperties> extensions(extensionCount);
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, extensions.data());
+        if (std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties &e) {
+                return std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
+            })) {
+            VkPhysicalDevicePCIBusInfoPropertiesEXT bus{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            properties.pNext = &bus;
+            vkGetPhysicalDeviceProperties2(physical, &properties);
+            const QString pci = QString::asprintf("%04x:%02x:%02x.%x", bus.pciDomain, bus.pciBus, bus.pciDevice, bus.pciFunction);
+            if (!options.headsetCardFile.isEmpty()) {
+                QFile kept(options.headsetCardFile);
+                const QString before = kept.open(QIODevice::ReadOnly) ? QString::fromLatin1(kept.readAll()).trimmed() : QString();
+                kept.close();
+                if (before != pci) {
+                    QSaveFile file(options.headsetCardFile);
+                    if (file.open(QIODevice::WriteOnly) && file.write(pci.toLatin1() + '\n') > 0 && file.commit()) {
+                        qCInfo(lcXr).noquote() << "the headset's card:" << pp.deviceName << "at" << pci << "(kept for the next start)";
+                    }
+                }
+            }
+            if (!options.renderCardPci.isEmpty() && options.renderCardPci != pci) {
+                qCWarning(lcXr).noquote() << "the headset is on" << pp.deviceName << "at" << pci << "but Rift Home renders on the card at"
+                                          << options.renderCardPci << "(apps' pictures cross between cards): it starts on the headset's next time";
+            }
+        }
+    }
 
     uint32_t familyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
@@ -2592,8 +2924,21 @@ bool XrCompositor::Impl::init()
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     vkAllocateCommandBuffers(device, &cbai, &cmd);
+    vkAllocateCommandBuffers(device, &cbai, &eyeCmd);
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     vkCreateFence(device, &fci, nullptr, &fence);
+    vkCreateFence(device, &fci, nullptr, &eyeFence);
+    if (const uint32_t bits = families[queueFamily].timestampValidBits; bits > 0 && pp.limits.timestampPeriod > 0.0f) {
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 2;
+        if (vkCreateQueryPool(device, &qpci, nullptr, &eyeQueries) == VK_SUCCESS) {
+            timestampPeriod = pp.limits.timestampPeriod;
+            timestampMask = bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+        } else {
+            eyeQueries = VK_NULL_HANDLE;
+        }
+    }
     if (!createWindowPass()) {
         return false;
     }
@@ -2712,6 +3057,8 @@ void XrCompositor::Impl::holdReplacedSurfaces(LayerBridge &bridge, LayerBridge::
 {
     constexpr auto kLongest = std::chrono::milliseconds(250);
     const Clock::time_point now = Clock::now();
+    frameSwapchainsStart = swapchainCount;
+    frameLayerSetups = 0;
     std::map<int, WindowPlacement *> windows;
     for (WindowPlacement &window : taken.windows) {
         windows[window.windowId] = &window;
@@ -2804,6 +3151,32 @@ void XrCompositor::Impl::holdReplacedSurfaces(LayerBridge &bridge, LayerBridge::
                 waiting = waiting || now - since->second <= kLongest;
             }
         }
+        // A window changing as a whole (a new one too) gets the swapchains its new pictures need before they show, at most
+        // kNewSwapchainsAFrame a frame, and waits until all are there: then they show together, as below, and no frame
+        // makes many at once (a window opening made all of its own in one frame: 45 ms, refreshes skipped).
+        if (changing || changed.contains(window.windowId) || windowHeld.contains(window.windowId)) {
+            for (const SurfacePlacement &surface : window.surfaces) {
+                const auto buffer = taken.buffers.find(surface.surfaceId);
+                if (buffer == taken.buffers.end() || !buffer->second) {
+                    continue;
+                }
+                const BufferHandoff &b = *buffer->second;
+                const std::optional<Target> target = chooseTarget(b.plan, b.drmFormat, swapchainFormats, b.kind == BufferHandoff::Kind::Shm);
+                if (!target) {
+                    continue;
+                }
+                SurfaceLayer &layer = layers[surface.surfaceId];
+                if (swapchainFits(layer, target->swapchain, b.shownWidth(), b.shownHeight())) {
+                    continue;
+                }
+                if (swapchainCount - frameSwapchainsStart < kNewSwapchainsAFrame && frameLayerSetups < kLayerSetupsAFrame
+                    && ensureSwapchain(layer, *target, b.shownWidth(), b.shownHeight(), b.width, b.height)) {
+                    ++frameLayerSetups;
+                    continue; // made now, ahead of its picture
+                }
+                waiting = true; // the next frame makes the next one
+            }
+        }
         if (changing) {
             for (const SurfacePlacement &surface : window.surfaces) {
                 changingWindowSurfaces.insert(surface.surfaceId);
@@ -2890,6 +3263,14 @@ void XrCompositor::Impl::destroyLayer(uint64_t id)
     }
     SurfaceLayer &layer = it->second;
     spareSwapchain(layer);
+    if (const auto pending = pendingSwapchains.find(&layer); pending != pendingSwapchains.end()) {
+        orphanSwapchains.push_back(std::move(pending->second)); // (a spare once made)
+        pendingSwapchains.erase(pending);
+    }
+    if (const auto pending = pendingPassImages.find(&layer); pending != pendingPassImages.end()) {
+        orphanPassImages.push_back(std::move(pending->second)); // (freed once made)
+        pendingPassImages.erase(pending);
+    }
     // Off the frame thread (a 4K picture's images are hundreds of MB): nothing uses them any more (the copies are done).
     if (layer.staging != VK_NULL_HANDLE) {
         freeLater([device = device, staging = layer.staging, memory = layer.stagingMemory] {
@@ -2897,12 +3278,19 @@ void XrCompositor::Impl::destroyLayer(uint64_t id)
             vkFreeMemory(device, memory, nullptr);
         });
     }
-    freeImageLater(layer.sourceImage, layer.sourceMemory);
+    // Its pass image and its shared-memory picture kept a while for another layer (spareImages); an NV12 one's two
+    // planes go.
+    if (layer.sourceChroma == VK_NULL_HANDLE) {
+        spareImage(false, layer.sourceFormat, layer.sourceWidth, layer.sourceHeight, layer.sourceImage, layer.sourceMemory);
+    } else {
+        freeImageLater(layer.sourceImage, layer.sourceMemory);
+    }
     freeImageLater(layer.sourceChroma, layer.sourceChromaMemory);
-    freeImageLater(layer.passImage, layer.passMemory);
+    spareImage(true, layer.storage, layer.passWidth, layer.passHeight, layer.passImage, layer.passMemory);
     freeImageLater(layer.scaledImage, layer.scaledMemory);
     layers.erase(it);
     warned.erase(id);
+    shmImagesGone.push_back(id); // its kept picture gone: a shm surface's next one carries all of it (told at the copies)
 }
 
 void XrCompositor::Impl::spareSwapchain(SurfaceLayer &layer)
@@ -2913,15 +3301,76 @@ void XrCompositor::Impl::spareSwapchain(SurfaceLayer &layer)
     spareSwapchains.push_back({layer.swapchain, std::move(layer.images), layer.format, layer.swapWidth, layer.swapHeight, Clock::now()});
     layer.swapchain = XR_NULL_HANDLE;
     layer.images.clear();
-    // A burst (a window with many surfaces closed): beyond twice the limit, the oldest go at once (bounded).
-    while (spareSwapchains.size() > 2 * kSpareSwapchains) {
-        xrDestroySwapchain(spareSwapchains.front().swapchain);
-        spareSwapchains.erase(spareSwapchains.begin());
+    // (Never destroyed here: a 4K swapchain's destroy holds the runtime 10-12 ms, a frame missed when a video's window
+    // is replaced at a new size. pruneSpareSwapchains destroys them after the frame went out, when nothing plays, and
+    // any burst past its hard limit.)
+}
+
+void XrCompositor::Impl::collectOrphanSwapchains(bool wait)
+{
+    for (auto it = orphanPassImages.begin(); it != orphanPassImages.end();) {
+        if (!wait && it->made.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        const auto made = it->made.get();
+        freeImageLater(made.first, made.second);
+        it = orphanPassImages.erase(it);
+    }
+    for (auto it = orphanSwapchains.begin(); it != orphanSwapchains.end();) {
+        if (!wait && it->made.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        MadeSwapchain m = it->made.get();
+        if (m.ok) {
+            spareSwapchains.push_back({m.swapchain, std::move(m.images), it->format, int(it->width), int(it->height), Clock::now()});
+        }
+        it = orphanSwapchains.erase(it);
     }
 }
 
 void XrCompositor::Impl::pruneSpareSwapchains(bool all)
 {
+    if (all) {
+        // Shutdown: every swapchain still being made, made and kept, so all are destroyed below.
+        for (auto &[layer, pending] : pendingSwapchains) {
+            orphanSwapchains.push_back(std::move(pending));
+        }
+        pendingSwapchains.clear();
+        for (auto &[layer, pending] : pendingPassImages) {
+            orphanPassImages.push_back(std::move(pending));
+        }
+        pendingPassImages.clear();
+    }
+    collectOrphanSwapchains(all);
+    // While a video plays, a swapchain is destroyed only past a hard limit (its destroy holds the runtime 10-12 ms, a
+    // picture repeated): spares wait for a quiet moment.
+    if (!all) {
+        bool playing = false;
+        for (const auto &[surface, pictures] : surfacePictures) {
+            playing = playing || pictures.size() >= 30; // 15 a second or more: a video's
+        }
+        double held = 0.0;
+        for (const SpareSwapchain &spare : spareSwapchains) {
+            held += spare.megabytes();
+        }
+        if (playing && spareSwapchains.size() <= 3 * kSpareSwapchains && held <= 3.0 * kSpareMegabytes) {
+            return;
+        }
+    }
+    // The spare images: all of them, or the oldest past its time or over the limit (one a frame).
+    double imageMegabytes = 0.0;
+    for (const SpareImage &spare : spareImages) {
+        imageMegabytes += spare.megabytes();
+    }
+    if (!spareImages.empty()
+        && (all || imageMegabytes > kSpareImageMegabytes || Clock::now() - spareImages.front().since >= kSpareImagesKept)) {
+        for (auto it = spareImages.begin(); it != spareImages.end() && (it == spareImages.begin() || all); ++it) {
+            freeImageLater(it->image, it->memory);
+        }
+        spareImages.erase(spareImages.begin(), all ? spareImages.end() : spareImages.begin() + 1);
+    }
     if (all) {
         for (const SpareSwapchain &spare : spareSwapchains) {
             xrDestroySwapchain(spare.swapchain);
@@ -2967,7 +3416,10 @@ void XrCompositor::Impl::shutdown()
     }
     for (auto &[windowId, w] : video3dWindows) {
         freeEyes(w);
-        freeHostBuffer(w.probe);
+        for (auto &slot : w.probeSlots) {
+            freeHostBuffer(slot.buffer);
+            slot = {};
+        }
         freeHostBuffer(w.shift);
         endWorker(std::move(w.worker));
     }
@@ -3004,6 +3456,23 @@ void XrCompositor::Impl::shutdown()
     }
     if (device != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+        vkDestroyDescriptorPool(device, eyeDescriptorPool, nullptr);
+        for (VkImageView v : eyeViews) {
+            vkDestroyImageView(device, v, nullptr);
+        }
+        for (BurstCapture &burst : burstsPending) { // (the device is idle by now)
+            for (BurstPart &part : burst.parts) {
+                freeHostBuffer(part.buffer);
+            }
+        }
+        burstsPending.clear();
+        if (video3dRecorder) {
+            video3dRecorder->flush(); // every buffer handed to it written and handed back
+        }
+        for (HostBuffer &buffer : burstReturns->written) {
+            freeHostBuffer(buffer);
+        }
+        burstReturns->written.clear();
         vkDestroyPipeline(device, pipelineRgba8, nullptr);
         vkDestroyPipeline(device, pipelineRgba16f, nullptr);
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -3019,9 +3488,15 @@ void XrCompositor::Impl::shutdown()
         vkDestroyDescriptorSetLayout(device, probeSetLayout, nullptr);
         vkDestroyPipelineLayout(device, warpPipelineLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, warpSetLayout, nullptr);
+        vkDestroyBuffer(device, warpDebugNone, nullptr);
+        vkFreeMemory(device, warpDebugNoneMemory, nullptr);
         vkDestroySampler(device, sampler, nullptr);
         vkDestroySampler(device, chromaSampler, nullptr);
         vkDestroyFence(device, fence, nullptr);
+        vkDestroyFence(device, eyeFence, nullptr);
+        if (eyeQueries != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(device, eyeQueries, nullptr);
+        }
         vkDestroyCommandPool(device, pool, nullptr);
         vkDestroyDevice(device, nullptr);
     }
@@ -3049,6 +3524,9 @@ void XrCompositor::Impl::pollEvents(bool &exit)
                 XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
                 begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 running = check(xrBeginSession(session, &begin), "xrBeginSession");
+                if (running && !sessionStart) {
+                    sessionStart = Clock::now();
+                }
                 break;
             }
             case XR_SESSION_STATE_STOPPING:
@@ -3062,6 +3540,10 @@ void XrCompositor::Impl::pollEvents(bool &exit)
             default:
                 break;
             }
+        } else if (event.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) {
+            const bool worn = reinterpret_cast<const XrEventDataUserPresenceChangedEXT *>(&event)->isUserPresent;
+            everWorn |= worn;
+            qCInfo(lcXr) << (worn ? "the headset is worn" : "the headset is not worn");
         } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             exit = true;
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
@@ -3089,8 +3571,9 @@ bool XrCompositor::Impl::swapchainFits(const SurfaceLayer &layer, VkFormat forma
         && double(layer.swapWidth) * layer.swapHeight <= std::max(2.25 * double(needWidth) * needHeight, double(roomySwapchainSide(needWidth)) * roomySwapchainSide(needHeight));
 }
 
-bool XrCompositor::Impl::ensureSwapchain(SurfaceLayer &layer, const Target &target, int width, int height, int passWidth, int passHeight)
+bool XrCompositor::Impl::ensureSwapchain(SurfaceLayer &layer, const Target &target, int width, int height, int passWidth, int passHeight, bool apart)
 {
+    swapchainPending = false;
     // The pass image: the full-size picture (width x height) in its top-left part, made for the whole buffer
     // (passWidth x passHeight: a crop of it changes size frame by frame while a video scrolls out of its page). Kept while
     // only the swapchain changes, or the picture still fits it.
@@ -3113,10 +3596,52 @@ bool XrCompositor::Impl::ensureSwapchain(SurfaceLayer &layer, const Target &targ
         layer.scaledMemory = VK_NULL_HANDLE;
         layer.hasImage = false;
         layer.shownWidth = layer.shownHeight = 0;
-        if (!createImage(target.storage, passWidth, passHeight, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                         layer.passImage, layer.passMemory)) {
-            qCWarning(lcXr) << "window pass image not created:" << int(target.storage) << passWidth << "x" << passHeight;
-            return false;
+        // A spare one first (larger only when the whole picture shows: a crop's pass image is the buffer's size). A new
+        // layer's made off the frame thread (a 4K one's memory took 10 ms), as its swapchain: shown once both are made.
+        if (!takeSpareImage(true, target.storage, passWidth, passHeight, passWidth == width && passHeight == height, layer.passImage, layer.passMemory)) {
+            if (apart && layer.swapchain == XR_NULL_HANDLE) {
+                auto pending = pendingPassImages.find(&layer);
+                if (pending != pendingPassImages.end()
+                    && (pending->second.storage != target.storage || pending->second.width != passWidth || pending->second.height != passHeight)) {
+                    orphanPassImages.push_back(std::move(pending->second));
+                    pendingPassImages.erase(pending);
+                    pending = pendingPassImages.end();
+                }
+                if (pending == pendingPassImages.end()) {
+                    PendingPassImage p;
+                    p.storage = target.storage;
+                    p.width = passWidth;
+                    p.height = passHeight;
+                    p.made = std::async(std::launch::async, [this, storage = target.storage, passWidth, passHeight] {
+                        std::pair<VkImage, VkDeviceMemory> made{VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        // (createImageNow: no frame statistics touched from this thread.)
+                        if (!createImageNow(storage, passWidth, passHeight, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, made.first,
+                                            made.second)) {
+                            made = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        }
+                        return made;
+                    });
+                    pendingPassImages.emplace(&layer, std::move(p));
+                    swapchainPending = true;
+                    return false;
+                }
+                if (pending->second.made.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    swapchainPending = true;
+                    return false;
+                }
+                const auto made = pending->second.made.get();
+                pendingPassImages.erase(pending);
+                if (made.first == VK_NULL_HANDLE) {
+                    qCWarning(lcXr) << "window pass image not created:" << int(target.storage) << passWidth << "x" << passHeight;
+                    return false;
+                }
+                layer.passImage = made.first;
+                layer.passMemory = made.second;
+            } else if (!createImage(target.storage, passWidth, passHeight, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                    layer.passImage, layer.passMemory)) {
+                qCWarning(lcXr) << "window pass image not created:" << int(target.storage) << passWidth << "x" << passHeight;
+                return false;
+            }
         }
         layer.storage = target.storage;
         layer.passWidth = passWidth;
@@ -3158,6 +3683,59 @@ bool XrCompositor::Impl::ensureSwapchain(SurfaceLayer &layer, const Target &targ
     ci.faceCount = 1;
     ci.arraySize = 1;
     ci.mipCount = 1;
+    // A new video's layer (nothing of it shown yet): its swapchain made on another thread, shown from the frame it is
+    // ready (other layers' clients may send one picture only: made at once).
+    if (apart && layer.swapchain == XR_NULL_HANDLE) {
+        auto pending = pendingSwapchains.find(&layer);
+        if (pending != pendingSwapchains.end() && (pending->second.format != format || pending->second.width != ci.width || pending->second.height != ci.height)) {
+            orphanSwapchains.push_back(std::move(pending->second)); // (another size meanwhile: a spare when ready)
+            pendingSwapchains.erase(pending);
+            pending = pendingSwapchains.end();
+        }
+        if (pending == pendingSwapchains.end()) {
+            PendingSwapchain p;
+            p.format = format;
+            p.width = ci.width;
+            p.height = ci.height;
+            p.made = std::async(std::launch::async, [session = session, ci] {
+                MadeSwapchain m;
+                const Clock::time_point start = Clock::now();
+                m.ok = XR_SUCCEEDED(xrCreateSwapchain(session, &ci, &m.swapchain));
+                if (m.ok) {
+                    uint32_t count = 0;
+                    xrEnumerateSwapchainImages(m.swapchain, 0, &count, nullptr);
+                    std::vector<XrSwapchainImageVulkan2KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+                    xrEnumerateSwapchainImages(m.swapchain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
+                    for (const XrSwapchainImageVulkan2KHR &image : images) {
+                        m.images.push_back(image.image);
+                    }
+                }
+                m.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                return m;
+            });
+            pendingSwapchains.emplace(&layer, std::move(p));
+            swapchainPending = true;
+            return false; // (its buffer kept for the next frame)
+        }
+        if (pending->second.made.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            swapchainPending = true;
+            return false;
+        }
+        MadeSwapchain m = pending->second.made.get();
+        pendingSwapchains.erase(pending);
+        swapchainTime.add(m.ms);
+        ++swapchainCount;
+        if (!m.ok) {
+            check(XR_ERROR_RUNTIME_FAILURE, "xrCreateSwapchain (made apart)");
+            return false;
+        }
+        layer.swapchain = m.swapchain;
+        layer.images = std::move(m.images);
+        layer.format = format;
+        layer.swapWidth = int(ci.width);
+        layer.swapHeight = int(ci.height);
+        return true;
+    }
     const Clock::time_point creating = Clock::now();
     const bool created = check(xrCreateSwapchain(session, &ci, &layer.swapchain), "xrCreateSwapchain");
     swapchainTime.add(std::chrono::duration<double, std::milli>(Clock::now() - creating).count());
@@ -3456,7 +4034,7 @@ bool XrCompositor::Impl::createWindowPass()
     dsl.bindingCount = 3;
     dsl.pBindings = warpBindings;
     vkCreateDescriptorSetLayout(device, &dsl, nullptr, &warpSetLayout);
-    const VkPushConstantRange warpRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(WarpParams)};
+    const VkPushConstantRange warpRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClassicWarpParams)};
     plci.pSetLayouts = &warpSetLayout;
     plci.pPushConstantRanges = &warpRange;
     vkCreatePipelineLayout(device, &plci, nullptr, &warpPipelineLayout);
@@ -3482,7 +4060,16 @@ bool XrCompositor::Impl::createWindowPass()
     dpci.maxSets = 512;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = sizes;
-    return vkCreateDescriptorPool(device, &dpci, nullptr, &descriptorPool) == VK_SUCCESS;
+    if (vkCreateDescriptorPool(device, &dpci, nullptr, &descriptorPool) != VK_SUCCESS) {
+        return false;
+    }
+    // Windows' 3D eyes (waitEyeWork): a warp set and a resample set an eye.
+    const VkDescriptorPoolSize eyeSizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128}};
+    VkDescriptorPoolCreateInfo eyePool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    eyePool.maxSets = 64;
+    eyePool.poolSizeCount = 2;
+    eyePool.pPoolSizes = eyeSizes;
+    return vkCreateDescriptorPool(device, &eyePool, nullptr, &eyeDescriptorPool) == VK_SUCCESS;
 }
 
 VkImageView XrCompositor::Impl::view(VkImage image, VkFormat format, VkImageUsageFlags usage)
@@ -3520,6 +4107,17 @@ void XrCompositor::Impl::barrier(VkImage image, VkImageLayout from, VkImageLayou
 
 bool XrCompositor::Impl::createImage(VkFormat format, int width, int height, VkImageUsageFlags usage, VkImage &image,
                                      VkDeviceMemory &memory)
+{
+    // Timed: each is an allocation of its own (a window opening in a long session set up a dozen layers in a frame).
+    const Clock::time_point start = Clock::now();
+    const bool made = createImageNow(format, width, height, usage, image, memory);
+    frameImageMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    ++imagesMade;
+    return made;
+}
+
+bool XrCompositor::Impl::createImageNow(VkFormat format, int width, int height, VkImageUsageFlags usage, VkImage &image,
+                                        VkDeviceMemory &memory)
 {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -3862,8 +4460,13 @@ VkImage XrCompositor::Impl::uploadShm(SurfaceLayer &layer, const BufferHandoff &
     const bool nv12 = buffer.drmFormat == DRM_FORMAT_NV12;
     const bool p010 = buffer.drmFormat == DRM_FORMAT_P010; // a camera's HDR picture: as NV12, 16-bit samples
     const bool planar = nv12 || p010;
+    // Only the part that changed (shmDamage), onto the kept image of the last uploaded picture.
+    const bool partial = !buffer.shmDamage.isEmpty() && !planar;
     if (layer.sourceImage == VK_NULL_HANDLE || layer.sourceFormat != format || layer.sourceWidth != buffer.width
         || layer.sourceHeight != buffer.height || (planar && layer.sourceChroma == VK_NULL_HANDLE)) {
+        if (partial) {
+            return VK_NULL_HANDLE; // no picture to put the part onto (the copies drop such a picture before: not reached)
+        }
         if (layer.sourceImage != VK_NULL_HANDLE) {
             vkDestroyImage(device, layer.sourceImage, nullptr);
             vkFreeMemory(device, layer.sourceMemory, nullptr);
@@ -3878,19 +4481,30 @@ VkImage XrCompositor::Impl::uploadShm(SurfaceLayer &layer, const BufferHandoff &
             layer.sourceChroma = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
         }
-        if (!createImage(format, buffer.width, buffer.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                         layer.sourceImage, layer.sourceMemory)) {
+        int spareWidth = buffer.width, spareHeight = buffer.height;
+        if ((planar || !takeSpareImage(false, format, spareWidth, spareHeight, false, layer.sourceImage, layer.sourceMemory))
+            && !createImage(format, buffer.width, buffer.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            layer.sourceImage, layer.sourceMemory)) {
             return VK_NULL_HANDLE;
         }
         layer.sourceFormat = format;
         layer.sourceWidth = buffer.width;
         layer.sourceHeight = buffer.height;
     }
-    barrier(layer.sourceImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (partial) {
+        barrier(layer.sourceImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT); // (its pixels kept)
+    } else {
+        barrier(layer.sourceImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
     VkBufferImageCopy region{};
     region.bufferRowLength = nv12 ? uint32_t(buffer.stride) : p010 ? uint32_t(buffer.stride) / 2 : uint32_t(buffer.stride) / bytesPerPixel(format);
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {uint32_t(buffer.width), uint32_t(buffer.height), 1};
+    if (partial) {
+        region.imageOffset = {buffer.shmDamage.x(), buffer.shmDamage.y(), 0};
+        region.imageExtent = {uint32_t(buffer.shmDamage.width()), uint32_t(buffer.shmDamage.height()), 1};
+    }
     vkCmdCopyBufferToImage(cmd, layer.staging, layer.sourceImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     barrier(layer.sourceImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -4179,7 +4793,7 @@ bool XrCompositor::Impl::recordShow(SurfaceLayer &layer, VkImage swapchainImage)
     return true;
 }
 
-bool XrCompositor::Impl::createHostBuffer(VkDeviceSize size, HostBuffer &buffer)
+bool XrCompositor::Impl::createHostBuffer(VkDeviceSize size, HostBuffer &buffer, bool readBack)
 {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
@@ -4191,7 +4805,8 @@ bool XrCompositor::Impl::createHostBuffer(VkDeviceSize size, HostBuffer &buffer)
     }
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, buffer.buffer, &requirements);
-    const int32_t type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const int32_t type = readBack ? readBackMemoryType(requirements.memoryTypeBits)
+                                  : memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = requirements.size;
     mai.memoryTypeIndex = uint32_t(type);
@@ -4206,6 +4821,34 @@ bool XrCompositor::Impl::createHostBuffer(VkDeviceSize size, HostBuffer &buffer)
         return false;
     }
     buffer.size = size;
+    return true;
+}
+
+bool XrCompositor::Impl::createDeviceBuffer(VkDeviceSize size, VkBuffer &buffer, VkDeviceMemory &memory)
+{
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    buffer = VK_NULL_HANDLE;
+    memory = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device, &bci, nullptr, &buffer) != VK_SUCCESS) {
+        buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device, buffer, &requirements);
+    const int32_t type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = requirements.size;
+    mai.memoryTypeIndex = uint32_t(type);
+    if (type < 0 || vkAllocateMemory(device, &mai, nullptr, &memory) != VK_SUCCESS) {
+        vkDestroyBuffer(device, buffer, nullptr);
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindBufferMemory(device, buffer, memory, 0);
     return true;
 }
 
@@ -4233,14 +4876,98 @@ void XrCompositor::Impl::endWorker(std::unique_ptr<Video3d::DepthWorker> worker)
     }
 }
 
+void XrCompositor::Impl::waitEyeWork()
+{
+    eyeWaitLast = 0.0;
+    if (!eyeWorkPending) {
+        return;
+    }
+    const Clock::time_point start = Clock::now();
+    const VkResult waited = vkWaitForFences(device, 1, &eyeFence, VK_TRUE, 1'000'000'000ull);
+    vkResetFences(device, 1, &eyeFence);
+    // A burst's parts, once the card has written them, handed to the recording to write from where they are (none
+    // touched if the wait failed: the card may still be on them); the buffers it wrote freed.
+    if (waited == VK_SUCCESS) {
+        for (BurstCapture &burst : burstsPending) {
+            for (BurstPart &part : burst.parts) {
+                if (burst.complete && video3dRecorder) {
+                    video3dRecorder->gridInPlace(burst.stream, burst.colour, part.name.constData(), part.type, part.width, part.height, part.channels,
+                                                 part.buffer.mapped, [returns = burstReturns, buffer = part.buffer] {
+                                                     std::lock_guard lock(returns->mutex);
+                                                     returns->written.push_back(buffer);
+                                                 });
+                } else {
+                    freeHostBuffer(part.buffer);
+                }
+            }
+        }
+        burstsPending.clear();
+    }
+    std::vector<HostBuffer> written;
+    {
+        std::lock_guard lock(burstReturns->mutex);
+        written.swap(burstReturns->written);
+    }
+    for (HostBuffer &buffer : written) {
+        freeHostBuffer(buffer);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    eyeWaitSum += ms;
+    eyeWaitLast = ms;
+    eyeWaitMost = std::max(eyeWaitMost, ms);
+    ++eyeWaits;
+    for (VkImageView v : eyeViews) {
+        vkDestroyImageView(device, v, nullptr);
+    }
+    eyeViews.clear();
+    eyeWorkPending = false;
+    if (eyeTimed) {
+        eyeTimed = false;
+        uint64_t stamps[2] = {0, 0};
+        if (vkGetQueryPoolResults(device, eyeQueries, 0, 2, sizeof(stamps), stamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const double gpuMs = double((stamps[1] - stamps[0]) & timestampMask) * double(timestampPeriod) / 1e6;
+            eyeGpuSum += gpuMs;
+            eyeGpuMost = std::max(eyeGpuMost, gpuMs);
+            ++eyeGpuCount;
+        }
+    }
+}
+
 void XrCompositor::Impl::freeEyes(Video3dWindow &w)
 {
     for (EyePicture &e : w.eyes) {
         if (e.swapchain != XR_NULL_HANDLE) {
             spareSwapchains.push_back({e.swapchain, std::move(e.images), e.format, e.swapWidth, e.swapHeight, Clock::now()});
         }
+        if (e.makingFull.made.valid()) {
+            orphanPassImages.push_back(std::move(e.makingFull)); // (freed once made, not waited for here)
+        }
+        if (e.making.valid()) { // (still being made: a spare once made, not waited for here)
+            PendingSwapchain making;
+            making.format = e.makingFormat;
+            making.width = uint32_t(e.makingWidth);
+            making.height = uint32_t(e.makingHeight);
+            making.made = std::move(e.making);
+            orphanSwapchains.push_back(std::move(making));
+        }
         freeImageLater(e.image, e.memory);
+        freeImageLater(e.full, e.fullMemory);
+        if (e.keys != VK_NULL_HANDLE) {
+            freeLater([device = device, keys = e.keys, memory = e.keysMemory] {
+                vkDestroyBuffer(device, keys, nullptr);
+                vkFreeMemory(device, memory, nullptr);
+            });
+        }
         e = EyePicture();
+    }
+    if (w.guide != VK_NULL_HANDLE) {
+        freeLater([device = device, guide = w.guide, memory = w.guideMemory] {
+            vkDestroyBuffer(device, guide, nullptr);
+            vkFreeMemory(device, memory, nullptr);
+        });
+        w.guide = VK_NULL_HANDLE;
+        w.guideMemory = VK_NULL_HANDLE;
+        w.guideSize = 0;
     }
     for (KeptPicture &k : w.kept) {
         freeImageLater(k.image, k.memory);
@@ -4261,7 +4988,7 @@ const XrCompositor::Impl::Video3dWindow *XrCompositor::Impl::convertedWindow(int
         : nullptr;
 }
 
-void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
+void XrCompositor::Impl::updateVideo3d(LayerBridge &bridge, const LayerBridge::Frame &taken)
 {
     ++video3dFrame;
     std::erase_if(endingWorkers, [](const std::future<void> &ending) {
@@ -4352,7 +5079,13 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
                    })) {
                 largest = w.surface;
             }
-            if (w.worker && (w.runtime != options.video3dRuntime || w.model != model)) {
+            w.others.clear();
+            for (const SurfacePlacement &surface : window.surfaces) {
+                if (surface.surfaceId != largest) {
+                    w.others.push_back(surface.surfaceId);
+                }
+            }
+            if (w.worker && (w.runtime != options.video3dRuntime || w.model != model || w.cardPci != options.video3dCardPci)) {
                 endWorker(std::move(w.worker)); // the setup changed: made again with the new one
                 w.kind = Video3d::PictureKind::Unknown;
                 w.hasShift = false;
@@ -4360,9 +5093,19 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
             }
             if (!w.worker) {
                 const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/rift-home/video3d");
-                w.worker = std::make_unique<Video3d::DepthWorker>(runtime.value_or(Video3d::Runtime::OnnxRuntime), model, cache);
+                w.worker = std::make_unique<Video3d::DepthWorker>(runtime.value_or(Video3d::Runtime::OnnxRuntime), model, cache, true, options.video3dCardPci);
+                if (!video3dRecorderLooked) {
+                    video3dRecorderLooked = true;
+                    video3dRecorder = Video3d::Recorder::fromEnvironment();
+                    if (video3dRecorder) {
+                        qCInfo(lcXr).noquote() << "3D video: recording into" << video3dRecorder->directory();
+                    }
+                }
+                w.worker->setRecorder(video3dRecorder);
+                newVideo3dStream(window.windowId, w, 2);
                 w.runtime = options.video3dRuntime;
                 w.model = model;
+                w.cardPci = options.video3dCardPci;
                 w.pictureWidth = w.pictureHeight = 0;
             }
             w.worker->setStrength(options.video3dStrength); // (Settings' depth and look, chosen while it plays: from its next picture)
@@ -4372,6 +5115,9 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
                 // are not this one's; the eyes keep showing the last pair until the next. The same video (the same
                 // size: recordVideo3d) goes on as it was, not decided again.
                 for (KeptPicture &k : w.kept) {
+                    if (video3dRecorder && k.id != 0 && !k.shown) {
+                        video3dRecorder->event("drop", w.stream(), k.id, {{"queue", 5}}); // its surface replaced before its eyes
+                    }
                     k.id = 0;
                 }
                 for (const SurfacePlacement &surface : window.surfaces) {
@@ -4391,8 +5137,17 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
             continue;
         }
         Video3dWindow &w = it->second;
+        if (w.filmTold) {
+            PointerEvent e;
+            e.type = PointerEvent::Type::Film3d; // (pressed false: no 3D film now)
+            e.windowId = it->first;
+            bridge.sendInput(e);
+        }
         freeEyes(w);
-        freeHostBuffer(w.probe);
+        for (auto &slot : w.probeSlots) {
+            freeHostBuffer(slot.buffer);
+            slot = {};
+        }
         freeHostBuffer(w.shift);
         endWorker(std::move(w.worker));
         layout.setStereo(it->first, Spatial::Stereo::Off);
@@ -4402,19 +5157,33 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
         video3dStatsAt = Clock::now();
         for (auto &[windowId, w] : video3dWindows) {
             if (w.kind == Video3d::PictureKind::Flat) {
-                qCInfo(lcXr).noquote() << "3D video: window" << windowId << "10 s:" << w.keptNow << "pictures," << w.pairsNow << "shown in 3D,"
+                qCInfo(lcXr).noquote() << "3D video: window" << windowId << "10 s:" << w.keptNow << "pictures," << w.pairsNow << "shown in 3D ("
+                                       << w.ownDepthNow << "with their own depth),"
                                        << w.depthsNow << "depths (" << QString::number(w.depthsNow ? w.depthMsNow / w.depthsNow : 0.0, 'f', 1)
                                        << "ms each, the model" << QString::number(w.depthsNow ? w.modelMsNow / w.depthsNow : 0.0, 'f', 1) << "ms, the shift"
-                                       << QString::number(w.depthsNow ? w.shiftMsNow / w.depthsNow : 0.0, 'f', 1) << "ms)";
+                                       << QString::number(w.depthsNow ? w.shiftMsNow / w.depthsNow : 0.0, 'f', 1) << "ms; the CPU"
+                                       << QString::number(w.depthsNow ? w.cpuMsNow / w.depthsNow : 0.0, 'f', 1) << "ms a picture); the shift moved"
+                                       << QString::number(w.shiftChangesNow ? w.shiftChangeNow / w.shiftChangesNow : 0.0, 'f', 3)
+                                       << "px a picture (an eye 1920 wide)," << QString::number(w.shiftChangesNow ? 100.0 * w.shiftChangeOverNow / w.shiftChangesNow : 0.0, 'f', 1)
+                                       << "% of the film over a quarter pixel";
             }
-            w.keptNow = w.pairsNow = w.depthsNow = 0;
-            w.depthMsNow = w.modelMsNow = w.shiftMsNow = 0.0;
+            w.keptNow = w.pairsNow = w.ownDepthNow = w.depthsNow = 0;
+            w.depthMsNow = w.modelMsNow = w.shiftMsNow = w.cpuMsNow = w.shiftChangeNow = w.shiftChangeOverNow = 0.0;
+            w.shiftChangesNow = 0;
         }
         if (waitWithModel.frames + waitWithoutModel.frames > 0) {
             qCInfo(lcXr).noquote() << "3D video: 10 s: the copies' wait for the card while a model ran" << waitWithModel.toString()
-                                   << "| while none ran" << waitWithoutModel.toString();
+                                   << "| while none ran" << waitWithoutModel.toString() << "| the frame's wait for the last frame's eyes (mean/most)"
+                                   << QString::number(eyeWaits ? eyeWaitSum / eyeWaits : 0.0, 'f', 2) + QLatin1Char('/') + QString::number(eyeWaitMost, 'f', 2)
+                                   << "ms (" << eyeWaits << "frames) | the eyes' work on the card (mean/most)"
+                                   << QString::number(eyeGpuCount ? eyeGpuSum / eyeGpuCount : 0.0, 'f', 2) + QLatin1Char('/') + QString::number(eyeGpuMost, 'f', 2)
+                                   << "ms";
         }
         waitWithModel = waitWithoutModel = GpuWait{};
+        eyeWaitSum = eyeWaitMost = 0.0;
+        eyeWaits = 0;
+        eyeGpuSum = eyeGpuMost = 0.0;
+        eyeGpuCount = 0;
     }
     // The workers' news: what the pictures are, the newest shifts, how the model is.
     for (auto &[windowId, w] : video3dWindows) {
@@ -4424,14 +5193,49 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
             layout.setStereo(windowId, kind == Video3d::PictureKind::SideBySide ? Spatial::Stereo::SideBySide
                                           : kind == Video3d::PictureKind::TopBottom ? Spatial::Stereo::TopBottom
                                                                                     : Spatial::Stereo::Off);
-            if (kind == Video3d::PictureKind::SideBySide || kind == Video3d::PictureKind::TopBottom) {
+            const bool film = kind == Video3d::PictureKind::SideBySide || kind == Video3d::PictureKind::TopBottom;
+            const auto placed = layout.windows().find(windowId);
+            const bool mpv = placed != layout.windows().end() && placed->second.appId == "mpv";
+            if (film) {
+                const QString pictures = kind == Video3d::PictureKind::SideBySide ? QStringLiteral("Its two pictures side by side: each eye sees its own.")
+                                                                                  : QStringLiteral("Its two pictures one over the other: each eye sees its own.");
+                // mpv draws its controls and subtitles across both pictures: hidden while it shows in 3D (its script).
                 showHint(QStringLiteral("3D film"),
-                         kind == Video3d::PictureKind::SideBySide ? QStringLiteral("Its two pictures side by side: each eye sees its own.")
-                                                                  : QStringLiteral("Its two pictures one over the other: each eye sees its own."),
-                         3);
+                         mpv ? pictures + QStringLiteral(" mpv's controls and subtitles are hidden while it shows in 3D.") : pictures, 3);
+            }
+            if (film != w.filmTold) {
+                w.filmTold = film;
+                PointerEvent e;
+                e.type = PointerEvent::Type::Film3d;
+                e.windowId = windowId;
+                e.pressed = film;
+                bridge.sendInput(e);
+            }
+        }
+        // A 3D film that fills its window with a full picture each eye: the window shows larger, each eye's picture
+        // filling it at the film's own shape (Spatial::windowStretch); as its pixels otherwise.
+        {
+            const Spatial::Stereo mode = kind == Video3d::PictureKind::SideBySide ? Spatial::Stereo::SideBySide
+                : kind == Video3d::PictureKind::TopBottom                        ? Spatial::Stereo::TopBottom
+                                                                                 : Spatial::Stereo::Off;
+            for (const WindowPlacement &window : taken.windows) {
+                if (window.windowId != windowId) {
+                    continue;
+                }
+                std::pair<float, float> stretch{1.0f, 1.0f};
+                for (const SurfacePlacement &surface : window.surfaces) {
+                    if (mode != Spatial::Stereo::Off && surface.surfaceId == w.surface
+                        && int64_t(surface.width) * surface.height * 10 >= int64_t(window.width) * window.height * 9) {
+                        stretch = Spatial::windowStretch(mode, surface.width, surface.height);
+                    }
+                }
+                layout.setStretch(windowId, stretch.first, stretch.second);
             }
         }
         if (std::optional<Video3d::DepthWorker::Depth> depth = w.worker->take()) {
+            if (video3dRecorder) {
+                video3dRecorder->event("depth-taken", depth->stream, depth->id, {{"frame", double(video3dFrame)}});
+            }
             const VkDeviceSize bytes = VkDeviceSize(depth->shift.size() * sizeof(float));
             if (w.shift.size != bytes) {
                 freeHostBuffer(w.shift);
@@ -4444,13 +5248,23 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
             static const bool keepDepth = !qEnvironmentVariable("RIFT_HOME_TEST_VIDEO3D_DUMP").isEmpty();
             if (keepDepth) {
                 w.lastDepth = depth->values;
+                w.lastShift = depth->shift;
+                w.lastRegion = depth->region;
             }
             w.shiftSize = depth->size;
+            w.shiftRegion = depth->region;
+            w.shiftId = depth->id;
             w.hasShift = true;
             ++w.depthsNow;
             w.depthMsNow += depth->milliseconds;
             w.modelMsNow += depth->modelMilliseconds;
             w.shiftMsNow += depth->shiftMilliseconds;
+            w.cpuMsNow += depth->cpuMilliseconds;
+            if (depth->shiftChange >= 0.0f) {
+                w.shiftChangeNow += depth->shiftChange;
+                w.shiftChangeOverNow += depth->shiftChangeOver;
+                ++w.shiftChangesNow;
+            }
         }
         const Video3d::DepthWorker::Model model = w.worker->model();
         if (model == Video3d::DepthWorker::Model::Loading) {
@@ -4462,8 +5276,11 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
             }
         } else if (model == Video3d::DepthWorker::Model::Failed && w.model3d != model) {
             if (w.model.isEmpty()) {
-                showHint(QStringLiteral("Not a 3D film"),
-                         QStringLiteral("Making 2D video 3D needs a runtime and a depth model: Settings, Display & Room, 3D setup."), 8);
+                // What is missing, by name, and where to set it.
+                showHint(options.video3dNeed.isEmpty() ? QStringLiteral("3D is not set up") : options.video3dNeed,
+                         QStringLiteral("This video is 2D. ") + (options.video3dNeedHow.isEmpty()
+                                                                     ? QStringLiteral("Choose a runtime and a depth model in Settings, Display & Room, 3D setup.")
+                                                                     : options.video3dNeedHow), 8);
             } else {
                 showHint(QStringLiteral("3D did not start"), w.worker->error(), 8);
             }
@@ -4476,7 +5293,27 @@ void XrCompositor::Impl::updateVideo3d(const LayerBridge::Frame &taken)
     }
 }
 
-void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, std::vector<XrSwapchain> &acquired)
+void XrCompositor::Impl::newVideo3dStream(int windowId, Video3dWindow &w, int reason)
+{
+    const Video3d::StreamId before = w.stream();
+    w.windowId = windowId;
+    ++w.generation;
+    if (video3dRecorder) {
+        video3dRecorder->event("reset", w.stream(), 0, {{"reason", reason}, {"fromGeneration", before.generation}});
+        QJsonObject stream;
+        stream.insert(QStringLiteral("window"), windowId);
+        stream.insert(QStringLiteral("generation"), qint64(w.generation));
+        stream.insert(QStringLiteral("runtime"), options.video3dRuntime);
+        stream.insert(QStringLiteral("model"), options.video3dModel);
+        stream.insert(QStringLiteral("card"), options.video3dCardName);
+        stream.insert(QStringLiteral("cardPci"), options.video3dCardPci);
+        stream.insert(QStringLiteral("strength"), double(options.video3dStrength));
+        stream.insert(QStringLiteral("rounder"), options.video3dRounder);
+        video3dRecorder->describe({{QStringLiteral("stream-%1-%2").arg(windowId).arg(w.generation), stream}});
+    }
+}
+
+void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, const BufferHandoff *buffer, std::vector<XrSwapchain> &acquired)
 {
     (void)acquired; // (the eyes are made after the copies: recordEyes)
     Video3dWindow *w = nullptr;
@@ -4496,25 +5333,45 @@ void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, 
         w->pictureWidth = layer.width;
         w->pictureHeight = layer.height;
         w->worker->restart();
+        newVideo3dStream(windowId, *w, 1);
         w->kind = Video3d::PictureKind::Unknown;
         w->hasShift = false;
         freeEyes(*w);
         layout.setStereo(windowId, Spatial::Stereo::Off);
     }
     const bool floatImages = layer.storage == VK_FORMAT_R16G16B16A16_SFLOAT;
+    // This copy: a new source (its probe, kept picture and depth all carry its id). A buffer copied, or the same picture
+    // shown again at another level ("reshow": no new buffer, the same picture as the source before).
+    const uint64_t source = ++w->sources;
+    if (video3dRecorder) {
+        video3dRecorder->event(buffer ? "copy" : "reshow", w->stream(), source,
+                               {{"frame", double(video3dFrame)}, {"token", buffer ? double(buffer->releaseToken) : 0.0},
+                                {"buffer", buffer ? double(buffer->bufferId) : 0.0}, {"width", layer.width}, {"height", layer.height},
+                                {"float", floatImages ? 1 : 0},
+                                {"encoding", layer.hdr.transfer == Color::LayerTransfer::Pq ? 2 : layer.format == VK_FORMAT_R8G8B8A8_SRGB ? 1 : 0}});
+    }
     // The probe: while what the picture is is not known, and for a 2D picture (the model's).
     w->probed = false;
-    // At most 30 a second (a 60 a second video's every other picture): the model at work back to back took the card from
-    // the headset's frames; the pictures between are shown with the newest depth.
-    constexpr auto kProbeEvery = std::chrono::milliseconds(30);
+    // Every picture its own depth: one with the picture before's (at most 30 a second, a 60 a second video's every other
+    // picture, as before) showed the last picture's outlines beside whatever moved, in one eye or the other.
+    // RIFT_HOME_VIDEO3D_PROBE_MS: at most one a so many milliseconds (before/after checks).
+    static const auto probeEvery = std::chrono::milliseconds(std::max(qEnvironmentVariableIntValue("RIFT_HOME_VIDEO3D_PROBE_MS"), 0));
     const Clock::time_point now = Clock::now();
-    if ((w->kind == Video3d::PictureKind::Unknown || w->kind == Video3d::PictureKind::Flat) && now - w->probedAt >= kProbeEvery) {
+    if ((w->kind == Video3d::PictureKind::Unknown || w->kind == Video3d::PictureKind::Flat) && now - w->probedAt >= probeEvery) {
         const QSize size = Video3d::modelInputSize(layer.width, layer.height);
         const VkDeviceSize bytes = VkDeviceSize(size.width()) * size.height() * 4;
-        if (w->probe.size != bytes) {
-            freeHostBuffer(w->probe);
+        Video3dWindow::ProbeSlot *slot = nullptr;
+        for (Video3dWindow::ProbeSlot &candidate : w->probeSlots) {
+            if (!candidate.pending) {
+                slot = &candidate;
+                break;
+            }
         }
-        if (w->probe.buffer != VK_NULL_HANDLE || createHostBuffer(bytes, w->probe)) {
+        if (slot && slot->buffer.size != bytes) {
+            freeHostBuffer(slot->buffer);
+        }
+        if (slot && (slot->buffer.buffer != VK_NULL_HANDLE || createHostBuffer(bytes, slot->buffer))) {
+            slot->size = size;
             w->probeSize = size;
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -4524,7 +5381,7 @@ void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, 
             const VkImageView picture = view(layer.passImage, layer.storage, VK_IMAGE_USAGE_STORAGE_BIT);
             if (picture != VK_NULL_HANDLE && vkAllocateDescriptorSets(device, &dsai, &set) == VK_SUCCESS) {
                 const VkDescriptorImageInfo image{VK_NULL_HANDLE, picture, VK_IMAGE_LAYOUT_GENERAL};
-                const VkDescriptorBufferInfo buffer{w->probe.buffer, 0, bytes};
+                const VkDescriptorBufferInfo buffer{slot->buffer.buffer, 0, bytes};
                 VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
                 writes[0].dstSet = set;
                 writes[0].dstBinding = 0;
@@ -4550,23 +5407,44 @@ void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, 
                 toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
                 toHost.srcQueueFamilyIndex = toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                toHost.buffer = w->probe.buffer;
+                toHost.buffer = slot->buffer.buffer;
                 toHost.size = VK_WHOLE_SIZE;
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &toHost, 0, nullptr);
                 w->probed = true;
-                w->probedId = ++w->probes;
+                w->probedId = source;
+                if (video3dRecorder) {
+                    video3dRecorder->event("probe", w->stream(), source, {{"width", size.width()}, {"height", size.height()}});
+                }
                 w->probedAt = now;
+                slot->id = w->probedId;
+                slot->pending = true;
             }
         }
     }
     if (w->kind != Video3d::PictureKind::Flat) {
         return;
     }
-    // The picture shown now kept, with its probe's id: the eyes are made from it when its depth comes.
-    KeptPicture &kept = w->kept[w->nextKept];
+    // The picture shown now kept, with its probe's id: the eyes are made from it when its depth comes. Twice the size of
+    // the copy the window shows (an area-filtered copy of its full-size picture), or the full-size picture itself: the
+    // eyes are warped at that size and made the shown size after, as the window's own copy is (a hair or a letter
+    // shifted by part of a pixel kept as sharp in one eye as in the other; warped at the copy's size, each eye blurred
+    // it by a different part of a pixel). (Always at full size, a 4K video's eyes cost the card 2 to 3 ms a picture.)
+    if (layer.passImage == VK_NULL_HANDLE) {
+        return;
+    }
+    const bool up = layer.level == Spatial::Sharpness::kUpLevel && (!sharpOff || layer.lens);
+    const int scaleMode = layer.shownSource == layer.passImage ? -1 : up ? 1 : 0;
+    const int warpWidth = scaleMode == 0 ? std::min(layer.width, 2 * layer.shownPictureWidth) : layer.width;
+    const int warpHeight = scaleMode == 0 ? std::min(layer.height, 2 * layer.shownPictureHeight) : layer.height;
+    const bool filtered = warpWidth < layer.width || warpHeight < layer.height;
+    const size_t keptSlot = w->nextKept;
+    KeptPicture &kept = w->kept[keptSlot];
     w->nextKept = (w->nextKept + 1) % w->kept.size();
-    const uint32_t cw = layer.shownCopyWidth;
-    const uint32_t ch = layer.shownCopyHeight;
+    if (video3dRecorder && kept.id != 0 && !kept.shown) {
+        video3dRecorder->event("drop", w->stream(), kept.id, {{"queue", 4}}); // its slot taken before its eyes were made
+    }
+    const uint32_t cw = uint32_t(warpWidth);
+    const uint32_t ch = uint32_t(warpHeight);
     if (kept.image == VK_NULL_HANDLE || kept.storage != layer.storage || kept.width < int(cw) || kept.height < int(ch)) {
         freeImageLater(kept.image, kept.memory);
         kept = KeptPicture();
@@ -4579,21 +5457,81 @@ void XrCompositor::Impl::recordVideo3d(uint64_t surfaceId, SurfaceLayer &layer, 
         kept.width = int(cw);
         kept.height = int(ch);
     }
-    barrier(kept.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageCopy region{};
-    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.extent = {cw, ch, 1};
-    vkCmdCopyImage(cmd, layer.shownSource, VK_IMAGE_LAYOUT_GENERAL, kept.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    barrier(kept.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-    kept.pictureWidth = layer.shownPictureWidth;
-    kept.pictureHeight = layer.shownPictureHeight;
+    if (filtered) {
+        // The area filter the window's own smaller copies get (resample.comp), at twice the shown size.
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = descriptorPool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &downsampleSetLayout;
+        const VkImageView fullView = view(layer.passImage, layer.storage, VK_IMAGE_USAGE_STORAGE_BIT);
+        const VkImageView keptView = view(kept.image, kept.storage, VK_IMAGE_USAGE_STORAGE_BIT);
+        if (fullView == VK_NULL_HANDLE || keptView == VK_NULL_HANDLE || vkAllocateDescriptorSets(device, &dsai, &set) != VK_SUCCESS) {
+            return;
+        }
+        const VkDescriptorImageInfo infos[2] = {{VK_NULL_HANDLE, fullView, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, keptView, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+        const DownsampleParams params{{layer.width, layer.height},
+                                      {warpWidth, warpHeight},
+                                      layer.format == VK_FORMAT_R8G8B8A8_SRGB ? 1u : 0u,
+                                      0u,
+                                      0u, // (the window's outline cleared in the eyes' own copy, not here)
+                                      0.0f,
+                                      {0.0f, 0.0f, 0.0f, 0.0f},
+                                      {0.0f, 0.0f, 0.0f, 0.0f},
+                                      {0.0f, 0.0f, 0.0f, 0.0f},
+                                      0.0f,
+                                      0.0f,
+                                      {},
+                                      {0.0f, 0.0f, 0.0f, 2.0f},
+                                      {0.0f, 0.0f, 0.0f, 1.0f}};
+        barrier(kept.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layer.storage == VK_FORMAT_R16G16B16A16_SFLOAT ? downsampleRgba16f : downsampleRgba8);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, downsamplePipelineLayout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, downsamplePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+        vkCmdDispatch(cmd, uint32_t(warpWidth + 1 + 15) / 16, uint32_t(warpHeight + 1 + 15) / 16, 1);
+        barrier(kept.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    } else {
+        barrier(kept.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.extent = {cw, ch, 1};
+        vkCmdCopyImage(cmd, layer.passImage, VK_IMAGE_LAYOUT_GENERAL, kept.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        barrier(kept.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    }
+    kept.pictureWidth = warpWidth;
+    kept.pictureHeight = warpHeight;
     kept.copyWidth = cw;
     kept.copyHeight = ch;
-    kept.id = ++w->keptSeq;
+    // How the window shows it (recordShow): its own picture, or a smaller or larger copy of it.
+    kept.eyeWidth = layer.shownCopyWidth;
+    kept.eyeHeight = layer.shownCopyHeight;
+    kept.shownWidth = layer.shownPictureWidth;
+    kept.shownHeight = layer.shownPictureHeight;
+    kept.scaleMode = scaleMode;
+    kept.encoding = layer.format == VK_FORMAT_R8G8B8A8_SRGB ? 1u : 0u;
+    kept.edges = layer.edges;
+    kept.sharpen = layer.sharpen;
+    kept.id = source;
+    kept.probeId = w->probed ? w->probedId : 0;
     kept.frame = video3dFrame;
     kept.shown = false;
     ++w->keptNow;
+    if (video3dRecorder) {
+        video3dRecorder->event("kept", w->stream(), source,
+                               {{"slot", double(keptSlot)}, {"warpWidth", warpWidth}, {"warpHeight", warpHeight}, {"eyeWidth", kept.eyeWidth},
+                                {"eyeHeight", kept.eyeHeight}, {"shownWidth", kept.shownWidth}, {"shownHeight", kept.shownHeight},
+                                {"scaleMode", kept.scaleMode}, {"probed", kept.probeId != 0 ? 1 : 0}});
+    }
 }
 
 bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer, const KeptPicture &keptPicture, std::vector<XrSwapchain> &acquired)
@@ -4602,12 +5540,117 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
     if (!w.hasShift || w.shift.buffer == VK_NULL_HANDLE || layer.format == VK_FORMAT_UNDEFINED) {
         return false;
     }
-    const uint32_t cw = kept->copyWidth;
-    const uint32_t ch = kept->copyHeight;
-    // Each eye's swapchain: the kept picture's size, the layer's format; a spare of that size, else new. Float pictures
+    const uint32_t cw = kept->eyeWidth;
+    const uint32_t ch = kept->eyeHeight;
+    const bool scaled = kept->scaleMode >= 0; // the warp's full-size eye made the window's copy's size after
+    // Each eye's swapchain: the window's copy's size, the layer's format; a spare of that size, else new. Float pictures
     // (HDR, and most video): the warp writes its images themselves (two full pictures' copies a picture saved).
     static const bool dumping = !qEnvironmentVariable("RIFT_HOME_TEST_VIDEO3D_DUMP").isEmpty();
     const bool direct = !eyesDirectRefused && !dumping && layer.format == VK_FORMAT_R16G16B16A16_SFLOAT && kept->storage == VK_FORMAT_R16G16B16A16_SFLOAT;
+    // A new size (a video replaced at another size): both eyes' swapchains made off the frame thread when no spare
+    // fits (a 4K one held the frame 10-20 ms), the old ones shown until both are ready, then both changed together.
+    {
+        bool need[2] = {false, false};
+        bool spareFits[2] = {false, false};
+        for (int i = 0; i < 2; ++i) {
+            const EyePicture &e = w.eyes[size_t(i)];
+            need[i] = e.swapchain == XR_NULL_HANDLE || e.format != layer.format || e.swapWidth != int(cw) || e.swapHeight != int(ch) || e.direct != direct;
+            for (const SpareSwapchain &spare : spareSwapchains) {
+                spareFits[i] = spareFits[i] || (!direct && spare.format == layer.format && spare.width == int(cw) && spare.height == int(ch));
+            }
+        }
+        const bool apart = (need[0] && !spareFits[0]) || (need[1] && !spareFits[1]);
+        if (apart) {
+            bool ready = true;
+            for (int i = 0; i < 2; ++i) {
+                EyePicture &e = w.eyes[size_t(i)];
+                if (!need[i]) {
+                    continue;
+                }
+                if (!e.making.valid() || e.makingWidth != int(cw) || e.makingHeight != int(ch) || e.makingFormat != layer.format || e.makingDirect != direct) {
+                    if (e.making.valid()) {
+                        PendingSwapchain old;
+                        old.format = e.makingFormat;
+                        old.width = uint32_t(e.makingWidth);
+                        old.height = uint32_t(e.makingHeight);
+                        old.made = std::move(e.making);
+                        orphanSwapchains.push_back(std::move(old)); // (a spare once made)
+                    }
+                    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+                    ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT
+                        | (direct ? (XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT | (video3dRecorder ? XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT : 0)) : 0);
+                    ci.format = layer.format;
+                    ci.sampleCount = 1;
+                    ci.width = cw;
+                    ci.height = ch;
+                    ci.faceCount = 1;
+                    ci.arraySize = 1;
+                    ci.mipCount = 1;
+                    e.makingWidth = int(cw);
+                    e.makingHeight = int(ch);
+                    e.makingFormat = layer.format;
+                    e.makingDirect = direct;
+                    e.making = std::async(std::launch::async, [session = session, ci] {
+                        MadeSwapchain m;
+                        const Clock::time_point start = Clock::now();
+                        m.ok = XR_SUCCEEDED(xrCreateSwapchain(session, &ci, &m.swapchain));
+                        if (m.ok) {
+                            uint32_t count = 0;
+                            xrEnumerateSwapchainImages(m.swapchain, 0, &count, nullptr);
+                            std::vector<XrSwapchainImageVulkan2KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+                            xrEnumerateSwapchainImages(m.swapchain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data()));
+                            for (const XrSwapchainImageVulkan2KHR &image : images) {
+                                m.images.push_back(image.image);
+                            }
+                        }
+                        m.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                        return m;
+                    });
+                }
+                ready = ready && e.making.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            }
+            if (!ready) {
+                return false; // (the eyes made at the old size meanwhile stay shown)
+            }
+            MadeSwapchain made[2];
+            bool ok = true;
+            for (int i = 0; i < 2; ++i) {
+                if (need[i]) {
+                    made[i] = w.eyes[size_t(i)].making.get();
+                    ok = ok && made[i].ok;
+                    swapchainTime.add(made[i].ms);
+                    ++swapchainCount;
+                }
+            }
+            if (!ok) {
+                for (int i = 0; i < 2; ++i) {
+                    if (made[i].ok) {
+                        spareSwapchains.push_back({made[i].swapchain, std::move(made[i].images), layer.format, int(cw), int(ch), Clock::now()});
+                    }
+                }
+                if (direct) {
+                    eyesDirectRefused = true;
+                    qCInfo(lcXr) << "3D video: the runtime makes no swapchains the warp may write: the eyes go through images of their own";
+                }
+                return false;
+            }
+            for (int i = 0; i < 2; ++i) {
+                EyePicture &e = w.eyes[size_t(i)];
+                if (!need[i]) {
+                    continue;
+                }
+                if (e.swapchain != XR_NULL_HANDLE) {
+                    spareSwapchains.push_back({e.swapchain, std::move(e.images), e.format, e.swapWidth, e.swapHeight, Clock::now()});
+                }
+                e.swapchain = made[i].swapchain;
+                e.images = std::move(made[i].images);
+                e.direct = direct;
+                e.format = layer.format;
+                e.swapWidth = int(cw);
+                e.swapHeight = int(ch);
+            }
+        }
+    }
     for (EyePicture &e : w.eyes) {
         if (e.swapchain == XR_NULL_HANDLE || e.format != layer.format || e.swapWidth != int(cw) || e.swapHeight != int(ch) || e.direct != direct) {
             if (e.swapchain != XR_NULL_HANDLE) {
@@ -4628,7 +5671,7 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
             if (e.swapchain == XR_NULL_HANDLE && direct) {
                 XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
                 ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT
-                    | XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
+                    | XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT | (video3dRecorder ? XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT : 0); // (a burst reads it)
                 ci.format = layer.format;
                 ci.sampleCount = 1;
                 ci.width = cw;
@@ -4695,17 +5738,147 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
             e.width = int(cw);
             e.height = int(ch);
         }
+        if (scaled && (e.full == VK_NULL_HANDLE || e.fullStorage != kept->storage || e.fullWidth < kept->pictureWidth || e.fullHeight < kept->pictureHeight)) {
+            // Made off the frame thread (a 4K one's memory took 5-7 ms); the eyes made at the old size stay shown
+            // meanwhile. (Read back too while recording: a burst copies its crop.)
+            const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | (video3dRecorder ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+            PendingPassImage &making = e.makingFull;
+            if (making.made.valid()
+                && (making.storage != kept->storage || making.width != kept->pictureWidth || making.height != kept->pictureHeight)) {
+                orphanPassImages.push_back(std::move(making)); // (freed once made)
+                making = PendingPassImage();
+            }
+            if (!making.made.valid()) {
+                making.storage = kept->storage;
+                making.width = kept->pictureWidth;
+                making.height = kept->pictureHeight;
+                making.made = std::async(std::launch::async, [this, storage = kept->storage, width = kept->pictureWidth, height = kept->pictureHeight, usage] {
+                    std::pair<VkImage, VkDeviceMemory> made{VK_NULL_HANDLE, VK_NULL_HANDLE};
+                    if (!createImageNow(storage, width, height, usage, made.first, made.second)) { // (no frame statistics from here)
+                        made = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+                    }
+                    return made;
+                });
+                return false;
+            }
+            if (making.made.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                return false;
+            }
+            const auto made = making.made.get();
+            making = PendingPassImage();
+            if (made.first == VK_NULL_HANDLE) {
+                return false;
+            }
+            freeImageLater(e.full, e.fullMemory);
+            e.full = made.first;
+            e.fullMemory = made.second;
+            e.fullStorage = kept->storage;
+            e.fullWidth = kept->pictureWidth;
+            e.fullHeight = kept->pictureHeight;
+        }
     }
+    // The film's box in the depth's pixels (none known: all of it).
+    const QRect film = w.shiftRegion.isValid() ? w.shiftRegion : QRect(QPoint(0, 0), w.shiftSize);
     const bool floatImages = kept->storage == VK_FORMAT_R16G16B16A16_SFLOAT;
     const VkImageView picture = view(kept->image, kept->storage, VK_IMAGE_USAGE_STORAGE_BIT);
     if (picture == VK_NULL_HANDLE) {
         return false;
     }
+    // A burst of the recording (RIFT_HOME_VIDEO3D_RECORD_BURST): this pair recorded from the card, over the crop.
+    bool capture = false;
+    if (video3dRecorder && video3dRecorder->dataWanted()) {
+        static const int burstPairs = qEnvironmentVariableIntValue("RIFT_HOME_VIDEO3D_RECORD_BURST");
+        if (burstArmed) {
+            burstLeft = burstPairs;
+            burstArmed = false;
+            // The runtime's own picture of what is shown (the last composition observable: every layer as the runtime
+            // drew it, one view), asked for as the burst begins, written beside the recording (black while the headset
+            // is not worn). Off the frame thread: the runtime takes it from its next frame.
+            if (burstPairs > 0 && runtimeApps && runtimeApps->canTakeScreenshot()) {
+                const QString path = video3dRecorder->directory() + QStringLiteral("/runtime-%1.png").arg(video3dFrame);
+                screenshotPool->start([apps = runtimeApps, recorder = video3dRecorder, path, stream = w.stream(), source = kept->id, frame = video3dFrame] {
+                    const int64_t asked = Video3d::Recorder::steadyNowNs();
+                    const bool taken = apps->takeScreenshot(path.toStdString(), std::chrono::seconds(5));
+                    recorder->eventAt(asked, "runtime-shot", stream, source,
+                                      {{"frame", double(frame)}, {"taken", taken ? 1 : 0}, {"ms", double(Video3d::Recorder::steadyNowNs() - asked) / 1e6}});
+                });
+            }
+        }
+        // (A pair only once its depth's data is recorded: the burst's pairs and the CPU's data one interval.)
+        capture = burstLeft > 0 && video3dRecorder->dataRecorded(w.stream(), w.shiftId);
+    } else {
+        burstArmed = true;
+    }
+    QRect crop;
+    QRect margin;
+    if (capture) {
+        static const QStringList asked = qEnvironmentVariable("RIFT_HOME_VIDEO3D_RECORD_CROP").split(QLatin1Char(','));
+        const QRect whole(0, 0, kept->pictureWidth, kept->pictureHeight);
+        crop = asked.size() == 4 ? QRect(asked[0].toInt(), asked[1].toInt(), asked[2].toInt(), asked[3].toInt())
+                                 : QRect(kept->pictureWidth / 2 - 256, kept->pictureHeight / 2 - 256, 512, 512);
+        crop = crop.intersected(whole);
+        // Around it what its pixels depend on: the largest move (0.1 of the width each way at most), a gap's search,
+        // the guide's and the colours' footprints.
+        const int around = int(std::ceil(0.05f * float(kept->pictureWidth))) + 96 + 16;
+        margin = crop.adjusted(-around, -16, around, 16).intersected(whole);
+        capture = !crop.isEmpty();
+    }
+    // The shown eyes over the crop, every pair: the crop at the shown size and 4 shown pixels around it (the resample's
+    // footprint), so every judged pair has both final eyes there.
+    QRect shownCrop;
+    if (capture) {
+        const double sx = double(kept->shownWidth) / double(kept->pictureWidth), sy = double(kept->shownHeight) / double(kept->pictureHeight);
+        shownCrop = QRect(QPoint(int(std::floor(crop.left() * sx)) - 4, int(std::floor(crop.top() * sy)) - 4),
+                          QPoint(int(std::ceil((crop.right() + 1) * sx)) + 3, int(std::ceil((crop.bottom() + 1) * sy)) + 3))
+                        .intersected(QRect(0, 0, kept->shownWidth, kept->shownHeight));
+    }
+    // The eyes whole as shown, and the window's other surfaces (shown over the video to both eyes): every so many pairs
+    // of a burst (RIFT_HOME_VIDEO3D_RECORD_SHOWN_EVERY, default 10), its first included.
+    static const int shownEvery = std::max(qEnvironmentVariableIsSet("RIFT_HOME_VIDEO3D_RECORD_SHOWN_EVERY")
+                                               ? qEnvironmentVariableIntValue("RIFT_HOME_VIDEO3D_RECORD_SHOWN_EVERY")
+                                               : 10,
+                                           1);
+    static const int burstPairs = qEnvironmentVariableIntValue("RIFT_HOME_VIDEO3D_RECORD_BURST");
+    const bool shownToo = capture && (burstPairs - burstLeft) % shownEvery == 0;
+    BurstCapture burst;
+    burst.stream = w.stream();
+    burst.colour = kept->id;
+    const auto bytesPerPixel = [](VkFormat format) {
+        return format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+    };
+    const auto gridType = [](VkFormat format) {
+        return format == VK_FORMAT_R16G16B16A16_SFLOAT ? Video3d::Recorder::GridType::F16 : Video3d::Recorder::GridType::U8;
+    };
+    // The parts copied so far wait for the eyes' fence whatever happens below (commands reading them may be recorded).
+    const auto keepBurst = qScopeGuard([&] {
+        if (!burst.parts.empty()) {
+            burstsPending.push_back(std::move(burst));
+        }
+    });
+    const auto copyImage = [&](const QByteArray &name, VkImage image, VkFormat format, const QRect &rect) {
+        BurstPart part;
+        part.name = name;
+        part.type = gridType(format);
+        part.width = rect.width();
+        part.height = rect.height();
+        part.channels = 4;
+        if (!createHostBuffer(VkDeviceSize(rect.width()) * rect.height() * bytesPerPixel(format), part.buffer, true)) {
+            return false;
+        }
+        barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {rect.x(), rect.y(), 0};
+        region.imageExtent = {uint32_t(rect.width()), uint32_t(rect.height()), 1};
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, part.buffer.buffer, 1, &region);
+        burst.parts.push_back(std::move(part));
+        return true;
+    };
     for (int eye = 0; eye < 2; ++eye) {
         EyePicture &e = w.eyes[size_t(eye)];
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = descriptorPool;
+        dsai.descriptorPool = eyeDescriptorPool;
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &warpSetLayout;
         uint32_t index = 0;
@@ -4717,14 +5890,17 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
         imageWait.timeout = XR_INFINITE_DURATION;
         xrWaitSwapchainImage(e.swapchain, &imageWait);
         acquired.push_back(e.swapchain);
-        const VkImage target = e.direct ? e.images[index] : e.image; // what the warp writes
-        const VkImageView out = view(target, e.direct ? layer.format : e.storage, VK_IMAGE_USAGE_STORAGE_BIT);
-        if (out == VK_NULL_HANDLE || vkAllocateDescriptorSets(device, &dsai, &set) != VK_SUCCESS) {
+        const VkImage target = e.direct ? e.images[index] : e.image; // the eye as shown
+        const VkImageView targetView = view(target, e.direct ? layer.format : e.storage, VK_IMAGE_USAGE_STORAGE_BIT);
+        const VkImage warped = scaled ? e.full : target; // what the warp writes
+        const VkImageView out = scaled ? view(e.full, e.fullStorage, VK_IMAGE_USAGE_STORAGE_BIT) : targetView;
+        if (out == VK_NULL_HANDLE || targetView == VK_NULL_HANDLE || vkAllocateDescriptorSets(device, &dsai, &set) != VK_SUCCESS) {
             return false;
         }
         const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, picture, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL}};
-        const VkDescriptorBufferInfo shift{w.shift.buffer, 0, w.shift.size};
-        VkWriteDescriptorSet writes[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        const VkDescriptorBufferInfo shiftInfo{w.shift.buffer, 0, w.shift.size};
+        VkWriteDescriptorSet writes[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         for (uint32_t i = 0; i < 3; ++i) {
             writes[i].dstSet = set;
             writes[i].dstBinding = i;
@@ -4733,20 +5909,79 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
             if (i < 2) {
                 writes[i].pImageInfo = &images[i];
             } else {
-                writes[i].pBufferInfo = &shift;
+                writes[i].pBufferInfo = &shiftInfo;
             }
         }
         vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-        barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-        // Half the shift each way: the left eye's picture from the kept one's right, the right eye's from its left.
-        const WarpParams params{{kept->pictureWidth, kept->pictureHeight},
-                                {int32_t(cw), int32_t(ch)},
-                                {w.shiftSize.width(), w.shiftSize.height()},
-                                eye == 0 ? -0.5f : 0.5f};
+        barrier(warped, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        // Half the shift each way, as 0.1.2: each eye pixel's colour from along its row at the shift there.
+        const ClassicWarpParams params{{kept->pictureWidth, kept->pictureHeight},
+                                       {scaled ? kept->pictureWidth : int32_t(cw), scaled ? kept->pictureHeight : int32_t(ch)},
+                                       {w.shiftSize.width(), w.shiftSize.height()},
+                                       eye == 0 ? -0.5f : 0.5f};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, floatImages ? warpRgba16f : warpRgba8);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, warpPipelineLayout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, warpPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
-        vkCmdDispatch(cmd, (cw + 15) / 16, (ch + 15) / 16, 1);
+        vkCmdDispatch(cmd, (uint32_t(params.copySize[0]) + 15) / 16, (uint32_t(params.copySize[1]) + 15) / 16, 1);
+        if (scaled) {
+            // The full-size eye made the window's copy's size, as the window's own copy is made (resample.comp: an area
+            // filter smaller, Lanczos-2 twice as big).
+            barrier(e.full, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+            VkDescriptorSet scaleSet = VK_NULL_HANDLE;
+            VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            sai.descriptorPool = eyeDescriptorPool;
+            sai.descriptorSetCount = 1;
+            sai.pSetLayouts = &downsampleSetLayout;
+            if (vkAllocateDescriptorSets(device, &sai, &scaleSet) != VK_SUCCESS) {
+                return false;
+            }
+            const VkDescriptorImageInfo scaleImages[2] = {{VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, targetView, VK_IMAGE_LAYOUT_GENERAL}};
+            VkWriteDescriptorSet scaleWrites[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            for (uint32_t i = 0; i < 2; ++i) {
+                scaleWrites[i].dstSet = scaleSet;
+                scaleWrites[i].dstBinding = i;
+                scaleWrites[i].descriptorCount = 1;
+                scaleWrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                scaleWrites[i].pImageInfo = &scaleImages[i];
+            }
+            vkUpdateDescriptorSets(device, 2, scaleWrites, 0, nullptr);
+            const DownsampleParams scale{{kept->pictureWidth, kept->pictureHeight},
+                                         {kept->shownWidth, kept->shownHeight},
+                                         kept->encoding,
+                                         uint32_t(kept->scaleMode),
+                                         kept->edges,
+                                         kept->sharpen,
+                                         {0.0f, 0.0f, 0.0f, 0.0f},
+                                         {0.0f, 0.0f, 0.0f, 0.0f},
+                                         {0.0f, 0.0f, 0.0f, 0.0f},
+                                         0.0f,
+                                         0.0f,
+                                         {},
+                                         {0.0f, 0.0f, 0.0f, 2.0f},
+                                         {0.0f, 0.0f, 0.0f, 1.0f}};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, floatImages ? downsampleRgba16f : downsampleRgba8);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, downsamplePipelineLayout, 0, 1, &scaleSet, 0, nullptr);
+            vkCmdPushConstants(cmd, downsamplePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scale), &scale);
+            vkCmdDispatch(cmd, uint32_t(kept->shownWidth + 1 + 15) / 16, uint32_t(kept->shownHeight + 1 + 15) / 16, 1);
+        }
+        if (capture) {
+            // This eye over the crop at the warp's size, and whole at the shown size (when made smaller or larger).
+            const VkFormat warpedFormat = scaled ? e.fullStorage : (e.direct ? layer.format : e.storage);
+            if (!copyImage(eye == 0 ? "left-warp" : "right-warp", warped, warpedFormat, crop)) {
+                return false;
+            }
+            if (!shownCrop.isEmpty()
+                && !copyImage(eye == 0 ? "left-shown-crop" : "right-shown-crop", target, e.direct ? layer.format : e.storage, shownCrop)) {
+                return false;
+            }
+            // Whole as shown (made smaller or larger, or the warp's own): every so many pairs of a burst.
+            if (shownToo
+                && !copyImage(eye == 0 ? "left-shown" : "right-shown", target, e.direct ? layer.format : e.storage,
+                              QRect(0, 0, kept->shownWidth, kept->shownHeight))) {
+                return false;
+            }
+        }
         if (e.direct) {
             // OpenXR wants a colour swapchain image back in COLOR_ATTACHMENT_OPTIMAL.
             barrier(target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
@@ -4763,9 +5998,43 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
         barrier(swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_MEMORY_READ_BIT);
     }
-    w.eyesRect = {{0, 0}, {kept->pictureWidth, kept->pictureHeight}};
+    w.eyesRect = {{0, 0}, {scaled ? kept->shownWidth : kept->pictureWidth, scaled ? kept->shownHeight : kept->pictureHeight}};
     w.eyesShown = true;
     ++w.pairsNow;
+    if (capture) {
+        // The picture over the margin, the shift the warp read (its own copy, as uploaded), what was recorded where.
+        // The window's other surfaces, as they are (their full-size pictures; each shown at its place to both eyes: the
+        // layer events), with this pair's whole eyes.
+        bool othersCopied = true;
+        int othersCount = 0;
+        for (uint64_t other : shownToo ? w.others : std::vector<uint64_t>()) {
+            const auto it = layers.find(other);
+            if (it == layers.end() || !it->second.hasImage || it->second.passImage == VK_NULL_HANDLE || it->second.width <= 0 || it->second.height <= 0) {
+                continue;
+            }
+            othersCopied = othersCopied
+                && copyImage("surface-" + QByteArray::number(qulonglong(other)), it->second.passImage, it->second.storage,
+                             QRect(0, 0, it->second.width, it->second.height));
+            ++othersCount;
+        }
+        if (othersCopied && copyImage("picture", kept->image, kept->storage, margin)) {
+            video3dRecorder->grid(w.stream(), kept->id, "shift-gpu", Video3d::Recorder::GridType::F32, w.shiftSize.width(), w.shiftSize.height(), 1,
+                                  w.shift.mapped);
+            video3dRecorder->event("burst", w.stream(), kept->id,
+                                   {{"frame", double(video3dFrame)}, {"depth", double(w.shiftId)}, {"cropX", crop.x()}, {"cropY", crop.y()},
+                                    {"cropWidth", crop.width()}, {"cropHeight", crop.height()}, {"marginX", margin.x()}, {"marginY", margin.y()},
+                                    {"marginWidth", margin.width()}, {"marginHeight", margin.height()}, {"warpWidth", kept->pictureWidth},
+                                    {"warpHeight", kept->pictureHeight}, {"shownWidth", kept->shownWidth}, {"shownHeight", kept->shownHeight},
+                                    {"scaled", scaled ? 1 : 0}, {"float", floatImages ? 1 : 0}, {"encoding", double(kept->encoding)},
+                                    {"scaleMode", kept->scaleMode}, {"edges", double(kept->edges)}, {"sharpen", kept->sharpen},
+                                    {"eyeWidth", double(cw)}, {"eyeHeight", double(ch)}, {"direct", w.eyes[0].direct ? 1 : 0},
+                                    {"shownToo", shownToo ? 1 : 0}, {"surfaces", othersCount}, {"shownCropX", shownCrop.x()},
+                                    {"shownCropY", shownCrop.y()}, {"shownCropWidth", shownCrop.width()}, {"shownCropHeight", shownCrop.height()},
+                                    {"filmLeft", film.left()}, {"filmTop", film.top()}, {"filmRight", film.right()}, {"filmBottom", film.bottom()}});
+            burst.complete = true;
+            --burstLeft;
+        }
+    }
     // Desk checks: the two eyes' pictures once, after a few seconds of 3D on a video (as sRGB pictures).
     static const QString dumpDir = qEnvironmentVariable("RIFT_HOME_TEST_VIDEO3D_DUMP");
     const auto recent = surfacePictures.find(w.surface);
@@ -4775,6 +6044,8 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
     if (!dumpDir.isEmpty() && dumpDue && !dumpPending && video && ++w.eyePairs >= 90) {
         dumpNext = Clock::now() + std::chrono::seconds(std::max(dumpEvery, 1));
         dumpDepth = w.lastDepth;
+        dumpShift = w.lastShift;
+        dumpRegion = w.lastRegion;
         dumpDepthSize = w.shiftSize;
         const VkDeviceSize bytes = VkDeviceSize(cw) * ch * (floatImages ? 8 : 4);
         dumpFloat = floatImages;
@@ -4782,7 +6053,7 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
         dumpWhite = layer.hdr.referenceWhiteNits > 0.0f ? layer.hdr.referenceWhiteNits : 203.0f;
         freeHostBuffer(dumpLeft);
         freeHostBuffer(dumpRight);
-        if (createHostBuffer(bytes, dumpLeft) && createHostBuffer(bytes, dumpRight)) {
+        if (createHostBuffer(bytes, dumpLeft, true) && createHostBuffer(bytes, dumpRight, true)) {
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.imageExtent = {cw, ch, 1};
@@ -4803,20 +6074,41 @@ bool XrCompositor::Impl::recordEyes(Video3dWindow &w, const SurfaceLayer &layer,
 void XrCompositor::Impl::readVideo3dProbes()
 {
     for (auto &[windowId, w] : video3dWindows) {
-        if (!w.probed || !w.worker || !w.probe.mapped) {
-            continue;
-        }
         w.probed = false;
-        Video3d::DepthWorker::Picture picture;
-        picture.width = w.probeSize.width();
-        picture.height = w.probeSize.height();
-        picture.id = w.probedId;
-        const auto *bytes = static_cast<const uint8_t *>(w.probe.mapped);
-        picture.rgba.assign(bytes, bytes + size_t(picture.width) * picture.height * 4);
-        if (dumpPending && dumpProbeSize == w.probeSize) {
-            dumpProbe = picture.rgba;
+        // This frame's probes, in the order they were made (two pictures in one frame: both, the older first).
+        std::vector<Video3dWindow::ProbeSlot *> made;
+        for (Video3dWindow::ProbeSlot &slot : w.probeSlots) {
+            if (slot.pending) {
+                made.push_back(&slot);
+            }
         }
-        w.worker->submit(std::move(picture));
+        std::sort(made.begin(), made.end(), [](const auto *a, const auto *b) {
+            return a->id < b->id;
+        });
+        for (Video3dWindow::ProbeSlot *slot : made) {
+            slot->pending = false;
+            if (!w.worker || !slot->buffer.mapped) {
+                continue;
+            }
+            Video3d::DepthWorker::Picture picture;
+            picture.width = slot->size.width();
+            picture.height = slot->size.height();
+            picture.id = slot->id;
+            picture.stream = w.stream();
+            if (video3dRecorder) {
+                video3dRecorder->event("probe-read", picture.stream, picture.id);
+            }
+            const auto *bytes = static_cast<const uint8_t *>(slot->buffer.mapped);
+            // (Plain loads from the card's write-combined memory: about a millisecond. Read faster (cached memory, or
+            // streaming loads), the depth model and the eyes started that much earlier in the frame, and met the
+            // runtime's own work on the card more often: 10 to 19 of its frames each 10 s a millisecond or more late, 0
+            // to 8 as it is. To come back to with the model's start timed against the runtime's frame.)
+            picture.rgba.assign(bytes, bytes + size_t(picture.width) * picture.height * 4);
+            if (dumpPending && dumpProbeSize == slot->size) {
+                dumpProbe = picture.rgba;
+            }
+            w.worker->submit(std::move(picture));
+        }
     }
     if (dumpPending) {
         dumpPending = false;
@@ -4828,7 +6120,7 @@ void XrCompositor::Impl::readVideo3dProbes()
         };
         const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("HHmmss"));
         screenshotPool->start([left = bytesOf(dumpLeft), right = bytesOf(dumpRight), probe = dumpProbe, probeSize = dumpProbeSize, size = dumpSize,
-                               floats = dumpFloat, pq = dumpPq, white = dumpWhite, depth = dumpDepth, depthSize = dumpDepthSize, stamp] {
+                               floats = dumpFloat, pq = dumpPq, white = dumpWhite, depth = dumpDepth, shift = dumpShift, region = dumpRegion, depthSize = dumpDepthSize, stamp] {
             const QString dir = qEnvironmentVariable("RIFT_HOME_TEST_VIDEO3D_DUMP");
             QDir().mkpath(dir);
             const auto save = [&](const std::vector<uint8_t> &bytes, const QString &plainName) {
@@ -4878,6 +6170,36 @@ void XrCompositor::Impl::readVideo3dProbes()
                 }
                 image.save(dir + QLatin1Char('/') + stamp + QStringLiteral("-video3d-depth.png"));
             }
+            // Its shift: red in front of the window, blue behind it (the most either way: full colour); how much of the
+            // picture and of its edges stands in front of the window.
+            if (!shift.empty() && size_t(depthSize.width()) * depthSize.height() == shift.size()) {
+                const auto [lo, hi] = std::minmax_element(shift.begin(), shift.end());
+                const float most = std::max({-*lo, *hi, 1e-6f});
+                QImage image(depthSize, QImage::Format_RGB888);
+                int front = 0, edgeFront = 0, edges = 0;
+                const int w = depthSize.width(), h = depthSize.height();
+                for (int y = 0; y < h; ++y) {
+                    uchar *row = image.scanLine(y);
+                    for (int x = 0; x < w; ++x) {
+                        const float v = shift[size_t(y) * w + x] / most;
+                        const uchar grey = 128;
+                        row[3 * x] = uchar(std::clamp(grey + (v < 0.0f ? -v * 127.0f : -v * 128.0f), 0.0f, 255.0f));
+                        row[3 * x + 1] = uchar(std::clamp(grey - std::abs(v) * 128.0f, 0.0f, 255.0f));
+                        row[3 * x + 2] = uchar(std::clamp(grey + (v > 0.0f ? v * 127.0f : v * 128.0f), 0.0f, 255.0f));
+                        const bool inFront = shift[size_t(y) * w + x] < -0.0005f; // (a twentieth of a percent of the width)
+                        front += inFront;
+                        if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+                            ++edges;
+                            edgeFront += inFront;
+                        }
+                    }
+                }
+                image.save(dir + QLatin1Char('/') + stamp + QStringLiteral("-video3d-shift.png"));
+                qCInfo(lcXr).noquote() << QStringLiteral("3D video: the shift %1 to %2 %% of the width; in front of the window %3 %% of the picture, %4 %% of its edges; its video's box %5,%6 %7x%8 of %9x%10")
+                                              .arg(*lo * 100.0f, 0, 'f', 2).arg(*hi * 100.0f, 0, 'f', 2)
+                                              .arg(100.0 * front / double(w * h), 0, 'f', 1).arg(100.0 * edgeFront / double(std::max(edges, 1)), 0, 'f', 1)
+                                              .arg(region.x()).arg(region.y()).arg(region.width()).arg(region.height()).arg(w).arg(h);
+            }
             qCInfo(lcXr).noquote() << "3D video: left and right pictures saved in" << dir;
         });
         freeHostBuffer(dumpLeft);
@@ -4905,6 +6227,15 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     if (logGaps && lastFrameStart != Clock::time_point() && frameStart - lastFrameStart > std::chrono::milliseconds(40)) {
         qCInfo(lcXr).noquote() << "frame gap:" << QString::number(msSince(lastFrameStart), 'f', 1) << "ms since the last frame began";
     }
+    // A frame half a refresh late or more (90 a second: 11.1 ms apart): the windows' depth models told (they make their
+    // pictures smaller if they cannot keep up as well: a single card shared with the frames).
+    if (lastFrameStart != Clock::time_point() && frameStart - lastFrameStart > std::chrono::microseconds(16700)) {
+        for (auto &[windowId, w] : video3dWindows) {
+            if (w.worker && w.kind == Video3d::PictureKind::Flat) {
+                w.worker->frameLate();
+            }
+        }
+    }
     lastFrameStart = frameStart;
 
     LayerBridge::Frame taken = bridge.take();
@@ -4913,9 +6244,6 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     holdReplacedSurfaces(bridge, taken); // (destroys the layers of the surfaces gone, or holds them a little)
     pruneImports(taken); // the last frame's copies are done (waited for): no import is in use
     destroyTime.add(msSince(destroyStart));
-    const Clock::time_point spareStart = Clock::now();
-    pruneSpareSwapchains(false);
-    spareTime.add(msSince(spareStart));
     frameImportMs = 0.0;
     double imageWaitMs = 0.0;
     double recordMs = 0.0;
@@ -4946,7 +6274,8 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
         taken.buffers[id] = std::move(art);
     }
     pendingArt.clear();
-    updateVideo3d(taken); // windows' 3D: before this frame's copies (their probes and right eyes)
+    waitEyeWork(); // the last frame's 3D eyes done: nothing they read is changed or freed now
+    updateVideo3d(bridge, taken); // windows' 3D: before this frame's copies (their probes and right eyes)
     if (liveRoom) {
         // The motion between its frames (a camera on the headset): what it is, measured from the head's turns.
         const auto now = Clock::now();
@@ -5310,11 +6639,13 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             live->second.view = turn;
         }
     }
-    // At most one new swapchain a frame (each costs the runtime 1-14 ms; Home opening asked for 10-12 at once and its
-    // frame took 20-35 ms; a 4K HDR video starting in a browser asked for 9 within seconds, two a frame took 19 ms):
-    // the others' pictures wait a frame, as a picture whose client GPU work is not done.
-    constexpr int kNewSwapchainsAFrame = 1;
-    const int swapchainsBefore = swapchainCount;
+    // At most kNewSwapchainsAFrame new swapchains a frame, those holdReplacedSurfaces() made counted: the others'
+    // pictures wait a frame, as a picture whose client GPU work is not done.
+    const int swapchainsBefore = frameSwapchainsStart;
+    for (uint64_t id : shmImagesGone) {
+        bridge.resetShmConsumed(id);
+    }
+    shmImagesGone.clear();
     for (auto &[id, buffer] : taken.buffers) {
         if (outOfView.contains(id) && layers.contains(id) && layers.at(id).hasImage) {
             ++skipped;
@@ -5335,6 +6666,27 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             }
             done.push_back(std::move(buffer));
             continue;
+        }
+        // A client's shm picture carrying only what changed, but no kept picture of that size to put it onto (a new layer,
+        // a new size): not shown; the whole picture asked for again (its window's current buffers published again).
+        if (buffer->kind == BufferHandoff::Kind::Shm && !buffer->shmDamage.isEmpty()) {
+            const auto kept = layers.find(id);
+            if (kept == layers.end() || kept->second.sourceImage == VK_NULL_HANDLE || kept->second.sourceFormat != target->source
+                || kept->second.sourceWidth != buffer->width || kept->second.sourceHeight != buffer->height) {
+                bridge.resetShmConsumed(id);
+                for (const WindowPlacement &w : taken.windows) {
+                    for (const SurfacePlacement &surface : w.surfaces) {
+                        if (surface.surfaceId == id) {
+                            PointerEvent e;
+                            e.type = PointerEvent::Type::Redraw;
+                            e.windowId = w.windowId;
+                            bridge.sendInput(e);
+                        }
+                    }
+                }
+                done.push_back(std::move(buffer));
+                continue;
+            }
         }
         // Memory not imported yet (a new window's buffers, a new video's frames): imported on the Importer's thread
         // (asked for when the app attached it, or now), its picture waits a frame or two (as above). Without the
@@ -5367,12 +6719,14 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
         const int pictureWidth = buffer->shownWidth();
         const int pictureHeight = buffer->shownHeight();
         layer.level = levelNext(layer, pictureWidth, pictureHeight); // its swapchain's size follows it
-        if (swapchainCount - swapchainsBefore >= kNewSwapchainsAFrame && !swapchainFits(layer, target->swapchain, pictureWidth, pictureHeight)
+        const bool setUp = !swapchainFits(layer, target->swapchain, pictureWidth, pictureHeight) || layer.passImage == VK_NULL_HANDLE;
+        if (setUp && (swapchainCount - swapchainsBefore >= kNewSwapchainsAFrame || frameLayerSetups >= kLayerSetupsAFrame)
             && !changingWindowSurfaces.contains(id)) {
             ++deferred;
             bridge.putBack(id, std::move(buffer));
             continue;
         }
+        frameLayerSetups += setUp;
         // RIFT_HOME_TEST_LAYER_CHURN=3 (desk checks): a video's layer on another swapchain every frame, as when an app
         // replaces its surface (its own handed back, another spare, or a new one, taken and shown this frame).
         static const bool churnSwapchain = qEnvironmentVariableIntValue("RIFT_HOME_TEST_LAYER_CHURN") == 3;
@@ -5380,8 +6734,12 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             spareSwapchain(layer);
             std::rotate(spareSwapchains.begin(), spareSwapchains.end() - 1, spareSwapchains.end()); // its own taken last
         }
-        if (!ensureSwapchain(layer, *target, pictureWidth, pictureHeight, buffer->width, buffer->height)) {
-            done.push_back(std::move(buffer));
+        if (!ensureSwapchain(layer, *target, pictureWidth, pictureHeight, buffer->width, buffer->height, true)) {
+            if (swapchainPending) {
+                bridge.putBack(id, std::move(buffer)); // (shown once its swapchain is made; a newer picture replaces it)
+            } else {
+                done.push_back(std::move(buffer));
+            }
             continue;
         }
         if (fresh) {
@@ -5432,13 +6790,22 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
                                                : SurfaceGeometry{},
                                          outline, radius, imports);
         if (recorded && !video3dWindows.empty()) {
-            recordVideo3d(id, layer, acquired);
+            recordVideo3d(id, layer, &*buffer, acquired);
         }
         recordMs += msSince(recordStart);
         if (recorded) {
             layer.hasImage = true;
             layer.alpha = outline || !(target->flags & kOpaque);
             ++copies;
+            if (buffer->shmSerial != 0) {
+                bridge.markShmConsumed(id, buffer->shmSerial); // its kept image is this picture now
+                const double sent = double(buffer->pixels.size()) / 1e6;
+                const QRect &part = buffer->shmDamage;
+                ++shmPictures;
+                shmParts += !part.isEmpty();
+                shmSentMegabytes += sent;
+                shmWholeMegabytes += part.isEmpty() ? sent : sent * buffer->width * buffer->height / (double(part.width()) * part.height());
+            }
         } else {
             ++notShown;
         }
@@ -5488,7 +6855,7 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
         acquired.push_back(layer.swapchain);
         const Clock::time_point recordStart = Clock::now();
         if (recordShow(layer, layer.images[index]) && !video3dWindows.empty()) {
-            recordVideo3d(id, layer, acquired);
+            recordVideo3d(id, layer, nullptr, acquired);
         }
         recordMs += msSince(recordStart);
         ++rescalesNow;
@@ -5521,39 +6888,6 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
                 recordShow(live->second, live->second.images[index]);
                 recordMs += msSince(recordStart);
             }
-        }
-    }
-    // Windows' 3D: both eyes' pictures, each picture kept a frame before (its depth ready by now: a few ms), the newest
-    // not shown yet, with the newest depth (its own, or the one before it when the model was late): every picture shown,
-    // a frame after it came, the video's own pace.
-    for (auto &[windowId, w] : video3dWindows) {
-        if (w.kind != Video3d::PictureKind::Flat || !w.hasShift) {
-            continue;
-        }
-        KeptPicture *next = nullptr;
-        for (KeptPicture &k : w.kept) {
-            if (k.id != 0 && !k.shown && k.frame < video3dFrame && k.image != VK_NULL_HANDLE && (!next || k.id > next->id)) {
-                next = &k;
-            }
-        }
-        if (!next) {
-            continue;
-        }
-        for (KeptPicture &k : w.kept) {
-            if (k.id != 0 && k.id <= next->id) {
-                k.shown = true; // (older ones not shown now: they would go backwards)
-            }
-        }
-        if (const auto layer = layers.find(w.surface); layer != layers.end()) {
-            if (!recording) {
-                vkResetCommandBuffer(cmd, 0);
-                vkResetDescriptorPool(device, descriptorPool, 0);
-                VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(cmd, &cbbi);
-                recording = true;
-            }
-            recordEyes(w, layer->second, *next, acquired);
         }
     }
     const Clock::time_point copySubmit = Clock::now();
@@ -5597,6 +6931,92 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
         XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         xrReleaseSwapchainImage(swapchain, &releaseInfo);
     }
+    // Windows' 3D: both eyes' pictures from the picture the newest depth is of (its own depth: a few ms after it came,
+    // by the next frame), not shown yet: every picture shown with its own depth, a frame after it came, the video's own
+    // pace. A picture whose depth is late waits for it, three frames at most, then goes with the newest depth (the model
+    // fell behind: better a picture than none). After the copies, on their own command buffer, not waited for: the
+    // frame goes on while the card makes them (they read only kept pictures; waitEyeWork() before the next frame).
+    bool eyesRecording = false;
+    std::vector<XrSwapchain> eyeAcquired;
+    for (auto &[windowId, w] : video3dWindows) {
+        if (w.kind != Video3d::PictureKind::Flat || !w.hasShift) {
+            continue;
+        }
+        KeptPicture *next = nullptr;
+        KeptPicture *newest = nullptr;
+        for (KeptPicture &k : w.kept) {
+            if (k.id == 0 || k.shown || k.frame >= video3dFrame || k.image == VK_NULL_HANDLE) {
+                continue;
+            }
+            if (k.probeId != 0 && k.probeId == w.shiftId) {
+                next = &k;
+            }
+            if (!newest || k.id > newest->id) {
+                newest = &k;
+            }
+        }
+        if (!next && newest && newest->frame + 3 <= video3dFrame) {
+            next = newest;
+        }
+        if (!next) {
+            continue;
+        }
+        if (next->probeId != 0 && next->probeId == w.shiftId) {
+            ++w.ownDepthNow;
+        }
+        for (KeptPicture &k : w.kept) {
+            if (k.id != 0 && k.id <= next->id) {
+                if (video3dRecorder && k.id < next->id && !k.shown) {
+                    video3dRecorder->event("skip", w.stream(), k.id, {{"frame", double(video3dFrame)}, {"for", double(next->id)}});
+                }
+                k.shown = true; // (older ones not shown now: they would go backwards)
+            }
+        }
+        if (const auto layer = layers.find(w.surface); layer != layers.end()) {
+            if (!eyesRecording) {
+                vkResetCommandBuffer(eyeCmd, 0);
+                vkResetDescriptorPool(device, eyeDescriptorPool, 0);
+                VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkBeginCommandBuffer(eyeCmd, &cbbi);
+                if (eyeQueries != VK_NULL_HANDLE) {
+                    vkCmdResetQueryPool(eyeCmd, eyeQueries, 0, 2);
+                    vkCmdWriteTimestamp(eyeCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, eyeQueries, 0);
+                }
+                eyesRecording = true;
+            }
+            std::swap(cmd, eyeCmd); // (recordEyes and the barriers record into cmd)
+            const bool made = recordEyes(w, layer->second, *next, eyeAcquired);
+            std::swap(cmd, eyeCmd);
+            if (video3dRecorder) {
+                video3dRecorder->event("eyes", w.stream(), next->id,
+                                       {{"frame", double(video3dFrame)}, {"depth", double(w.shiftId)}, {"own", next->probeId != 0 && next->probeId == w.shiftId ? 1 : 0},
+                                        {"ok", made ? 1 : 0}, {"ageFrames", double(video3dFrame - next->frame)}});
+            }
+            if (made) {
+                w.eyesColour = next->id;
+                w.eyesDepth = w.shiftId;
+            }
+        }
+    }
+    if (eyesRecording) {
+        if (eyeQueries != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp(eyeCmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, eyeQueries, 1);
+            eyeTimed = true;
+        }
+        vkEndCommandBuffer(eyeCmd);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &eyeCmd;
+        vkQueueSubmit(queue, 1, &submit, eyeFence);
+        eyeWorkPending = true;
+        eyeViews.insert(eyeViews.end(), frameViews.begin(), frameViews.end());
+        frameViews.clear();
+        for (XrSwapchain swapchain : eyeAcquired) {
+            XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            xrReleaseSwapchainImage(swapchain, &releaseInfo);
+        }
+    }
     for (auto &[image, memory] : imports) {
         vkDestroyImage(device, image, nullptr);
         vkFreeMemory(device, memory, nullptr);
@@ -5608,6 +7028,8 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     imageWaitTime.add(imageWaitMs);
     importTime.add(frameImportMs);
     recordTime.add(recordMs);
+    imageMakeTime.add(frameImageMs);
+    frameImageMs = 0.0;
     copyTime.add(msSince(frameStart));
 
     // Where the head is, the windows in the room, and what the controllers do with them.
@@ -5905,18 +7327,40 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     };
     // The window being drawn's 3D (its surfaces each eye's own: Spatial::Stereo); off for everything else.
     Spatial::Stereo stereoNow = Spatial::Stereo::Off;
+    // The window being drawn shows larger while its 3D film fills it (SpatialWindow::stretchX): each eye's picture fills it.
+    bool stretchedNow = false;
     // Its 2D video made 3D: that surface's layer, and the window whose eyes' swapchains show it; none for everything else.
     const SurfaceLayer *convertedNow = nullptr;
     const Video3dWindow *convertedEyes = nullptr;
+    // A recording's data window (RIFT_HOME_VIDEO3D_RECORD_DATA): the 3D window being drawn, whose layers are recorded as
+    // they go out (none: not recorded), and the surface being added.
+    const Video3dWindow *layersRecordedFor = nullptr;
+    uint64_t surfaceNow = 0;
+    // One layer as it goes out: its eye (0 left, 1 right, 2 both), its place in the frame's layers, its kind (0 quad: a
+    // and b its width and height; 1 cylinder: radius, central angle, c its aspect ratio), where, and the part shown.
+    const auto recordLayer = [&](const SurfaceLayer &layer, int eye, int kind, const XrPosef &pose, float a, float b, float c, const XrRect2Di &rect,
+                                 bool headLocked) {
+        const bool converted = convertedNow == &layer && convertedEyes;
+        video3dRecorder->event("layer", layersRecordedFor->stream(), converted ? convertedEyes->eyesColour : 0,
+                               {{"frame", double(video3dFrame)}, {"surface", double(surfaceNow)}, {"eye", eye}, {"order", double(headers.size() - 1)},
+                                {"kind", kind}, {"x", pose.position.x}, {"y", pose.position.y}, {"z", pose.position.z}, {"qx", pose.orientation.x},
+                                {"qy", pose.orientation.y}, {"qz", pose.orientation.z}, {"qw", pose.orientation.w}, {"a", a}, {"b", b}, {"c", c},
+                                {"rectX", rect.offset.x}, {"rectY", rect.offset.y}, {"rectWidth", rect.extent.width}, {"rectHeight", rect.extent.height},
+                                {"alpha", layer.alpha ? 1 : 0}, {"converted", converted ? 1 : 0}, {"headLocked", headLocked ? 1 : 0},
+                                {"float", layer.storage == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : 0}, {"transfer", double(int(layer.hdr.transfer))},
+                                {"level", layer.level}, {"width", layer.width}, {"height", layer.height},
+                                {"displayNs", double(frameState.predictedDisplayTime)}});
+    };
     // Each eye's part of a layer's picture and how much of its place it fills (its own picture, both eyes, when off).
-    const auto eyeParts = [&stereoNow, &convertedNow, &convertedEyes](const SurfaceLayer &layer) {
+    const auto eyeParts = [&stereoNow, &stretchedNow, &convertedNow, &convertedEyes](const SurfaceLayer &layer) {
         const XrRect2Di shown = shownRect(layer);
         if (convertedNow == &layer && convertedEyes) { // each eye its own swapchain, the same part of it
             const XrRect2Di eyes = convertedEyes->eyesRect;
             const std::array<std::pair<XrRect2Di, XrEyeVisibility>, 2> parts{{{eyes, XR_EYE_VISIBILITY_LEFT}, {eyes, XR_EYE_VISIBILITY_RIGHT}}};
             return std::tuple{2, parts, 1.0f, 1.0f};
         }
-        const auto [sx, sy] = Spatial::eyeScale(stereoNow, layer.width, layer.height);
+        // A full picture each eye: at half its place (its own shape), or filling a window shown larger for it.
+        const auto [sx, sy] = stretchedNow ? std::pair{1.0f, 1.0f} : Spatial::eyeScale(stereoNow, layer.width, layer.height);
         std::array<std::pair<XrRect2Di, XrEyeVisibility>, 2> parts{};
         for (int eye = 0; eye < 2; ++eye) {
             const Spatial::PixelRect r = Spatial::eyeRect(stereoNow, eye, {shown.offset.x, shown.offset.y, shown.extent.width, shown.extent.height});
@@ -5943,12 +7387,20 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             quad.space = quadSpace;
             quad.eyeVisibility = eyes == 1 ? XR_EYE_VISIBILITY_BOTH : parts[size_t(eye)].second;
             quad.subImage.swapchain = convertedNow == &layer && convertedEyes ? convertedEyes->eyes[size_t(eye)].swapchain : layer.swapchain;
+            if (convertedNow == &layer && convertedEyes && video3dRecorder) {
+                video3dRecorder->event("submit", convertedEyes->stream(), convertedEyes->eyesColour,
+                                       {{"eye", eye}, {"frame", double(video3dFrame)}, {"depth", double(convertedEyes->eyesDepth)},
+                                        {"displayNs", double(frameState.predictedDisplayTime)}});
+            }
             quad.subImage.imageRect = eyes == 1 ? shownRect(layer) : parts[size_t(eye)].first;
             quad.pose = toXr(quadSpace == space ? recline * pose : pose);
             quad.size = eyeSize;
             quad.next = chain(layer, glass);
             quads.push_back(quad);
             headers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&quads.back()));
+            if (layersRecordedFor) {
+                recordLayer(layer, eyes == 1 ? 2 : eye, 0, quad.pose, quad.size.width, quad.size.height, 0.0f, quad.subImage.imageRect, quadSpace != space);
+            }
             if (eye > 0) {
                 continue; // a screenshot shows what the left eye sees
             }
@@ -5983,6 +7435,11 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             arc.space = arcSpace;
             arc.eyeVisibility = eyes == 1 ? XR_EYE_VISIBILITY_BOTH : parts[size_t(eye)].second;
             arc.subImage.swapchain = convertedNow == &layer && convertedEyes ? convertedEyes->eyes[size_t(eye)].swapchain : layer.swapchain;
+            if (convertedNow == &layer && convertedEyes && video3dRecorder) {
+                video3dRecorder->event("submit", convertedEyes->stream(), convertedEyes->eyesColour,
+                                       {{"eye", eye}, {"frame", double(video3dFrame)}, {"depth", double(convertedEyes->eyesDepth)},
+                                        {"displayNs", double(frameState.predictedDisplayTime)}});
+            }
             arc.subImage.imageRect = eyes == 1 ? shownRect(layer) : parts[size_t(eye)].first;
             const Spatial::Pose arcPose{surface.orientation * Spatial::Quat::fromYaw(-x / radius), surface.transform({0.0f, y, radius})};
             arc.pose = toXr(arcSpace == space ? recline * arcPose : arcPose);
@@ -5992,6 +7449,9 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             arc.next = chain(layer, glass);
             cylinders.push_back(arc);
             headers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&cylinders.back()));
+            if (layersRecordedFor) {
+                recordLayer(layer, eyes == 1 ? 2 : eye, 1, arc.pose, arc.radius, arc.centralAngle, arc.aspectRatio, arc.subImage.imageRect, arcSpace != space);
+            }
             if (eye > 0) {
                 continue; // a screenshot shows what the left eye sees
             }
@@ -6303,27 +7763,11 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
                 addQuad(layer->second, layout.pointOn(window, r.x, r.y, 0.002f), {r.width, r.height}, base, glass);
             }
         };
-        part(kGrabPart, c.frame.grab, true);
+        // The strips along the top and bottom bend with a curved window; the side's is as narrow as a bar.
+        part(kBottomStrip, c.bottomStrip, true);
         part(kMenuPart, c.frame.menu);
-        part(kTiltPart, c.frame.tilt);
-        part(kResetPart, c.frame.resetTilt);
-        part(kScalePart, c.frame.scale);
-        part(kLockPart, c.frame.lock);
-        if (resizable(window)) {
-            // Not on a fullscreen window (its size in pixels is the screen's; the scale handle makes it bigger), except
-            // the cinema screen: any size and shape, the app fills it.
-            part(kResizePart, c.frame.resize);
-        }
-        if (cylinderLayers) {
-            // The curvature slider: its track, the knob where the curvature is, the flat dot.
-            part(kCurvePart, c.frame.curve, true);
-            const float knob = Spatial::FrameLayout::kKnob * c.frame.unit;
-            const auto knobLayer = layers.find(chromeLayer(windowId, kKnobPart));
-            if (knobLayer != layers.end() && knobLayer->second.hasImage) {
-                addQuad(knobLayer->second, layout.pointOn(window, c.frame.knobX(window.curvature), c.frame.curve.y, 0.004f), {knob, knob}, base);
-            }
-            part(kFlatPart, c.frame.resetCurve);
-        }
+        part(kSideStrip, c.sideStrip);
+        part(kTopStrip, c.topStrip, true);
         if (c.frame.aspectsShown && c.aspectArt) {
             part(kAspectPart, c.frame.aspectBar);
         }
@@ -6378,6 +7822,15 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             scale = placed->second.scale;
         }
         const float ppm = options.pixelsPerMeter / scale;
+        // Larger while its 3D film fills it (SpatialWindow::stretchX): its surfaces' places and sizes with it.
+        float stretchX = 1.0f;
+        float stretchY = 1.0f;
+        if (!options.viewLocked) {
+            if (const auto placed = layout.windows().find(window.windowId); placed != layout.windows().end()) {
+                stretchX = placed->second.stretchX;
+                stretchY = placed->second.stretchY;
+            }
+        }
         // Curved: every surface a piece of the window's cylinder.
         float radius = 0.0f;
         if (!options.viewLocked && cylinderLayers) {
@@ -6401,6 +7854,19 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
                 ? placedForStereo->second.stereo
                 : Spatial::Stereo::Off;
         }
+        // Only the film's own surface is split between the eyes; the window's others (a page around its video, a popup)
+        // show whole to both (desk checks' RIFT_HOME_TEST_STEREO: every surface).
+        const Spatial::Stereo windowStereo = stereoNow;
+        uint64_t filmSurface = 0;
+        if (testStereo.isEmpty()) {
+            if (const auto film = video3dWindows.find(window.windowId); film != video3dWindows.end()) {
+                filmSurface = film->second.surface;
+            }
+        }
+        const auto stereoOf = [&](uint64_t surfaceId) {
+            return testStereo.isEmpty() && surfaceId != filmSurface ? Spatial::Stereo::Off : windowStereo;
+        };
+        stretchedNow = stretchX != 1.0f || stretchY != 1.0f;
         // A 2D video made 3D: its video's surface, each eye from its own swapchain (once the first pair is made).
         convertedNow = nullptr;
         convertedEyes = nullptr;
@@ -6447,25 +7913,37 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
             was.width = window.width;
             was.height = window.height;
         }
+        if (video3dRecorder && video3dRecorder->dataWanted()) {
+            if (const auto film = video3dWindows.find(window.windowId); film != video3dWindows.end()) {
+                layersRecordedFor = &film->second;
+            }
+        }
         for (const SurfacePlacement &surface : window.surfaces) {
             const auto it = layers.find(surface.surfaceId);
             if (it == layers.end() || !it->second.hasImage) {
                 continue;
             }
-            const float lx = (surface.x + surface.width / 2.0f - window.width / 2.0f) / ppm;
-            const float ly = -(surface.y + surface.height / 2.0f - window.height / 2.0f) / ppm;
+            surfaceNow = surface.surfaceId;
+            const float lx = (surface.x + surface.width / 2.0f - window.width / 2.0f) / ppm * stretchX;
+            const float ly = -(surface.y + surface.height / 2.0f - window.height / 2.0f) / ppm * stretchY;
+            const float width = surface.width / ppm * stretchX;
+            const float height = surface.height / ppm * stretchY;
+            stereoNow = stereoOf(surface.surfaceId);
             // Settings' window is glass too (its translucent background frosted).
             const bool glass = window.appId == "org.rifthome.settings";
             if (radius > 0.0f) {
-                addArc(it->second, windowPose, radius, lx, ly, surface.width / ppm, surface.height / ppm, 0.0f, base, glass);
+                addArc(it->second, windowPose, radius, lx, ly, width, height, 0.0f, base, glass);
                 continue;
             }
             const Spatial::Pose pose{windowPose.orientation, windowPose.transform({lx, ly, 0.0f})};
-            addQuad(it->second, pose, {surface.width / ppm, surface.height / ppm}, options.viewLocked ? viewSpace : base, glass);
+            addQuad(it->second, pose, {width, height}, options.viewLocked ? viewSpace : base, glass);
         }
         stereoNow = Spatial::Stereo::Off; // its frame and the rest: both eyes
+        stretchedNow = false;
         convertedNow = nullptr;
         convertedEyes = nullptr;
+        layersRecordedFor = nullptr;
+        surfaceNow = 0;
         // Its frame, while it shows: drawn with its window, so nearer windows cover it. While the keyboard is open, the
         // window it types into shows its grab bar (dim): where the keys go.
         const auto framed = chrome.find(window.windowId);
@@ -6570,7 +8048,11 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     // A short message (game mode's way out), for its few seconds.
     const auto hint = layers.find(kHintLayer);
     if (hintUntil && Clock::now() < *hintUntil && !options.viewLocked && hint != layers.end() && hint->second.hasImage) {
-        addQuad(hint->second, hintPose, {Spatial::NotificationLayout::kCardWidth, Spatial::NotificationLayout::kCardHeight}, base, true);
+        // As tall as its card (FrameArt::hintCard: its text's height), from the picture shown (painted apart, it can lag).
+        const SurfaceLayer &card = hint->second;
+        const float height = card.width > 0 ? Spatial::NotificationLayout::kCardWidth * float(card.height) / float(card.width)
+                                            : Spatial::NotificationLayout::kCardHeight;
+        addQuad(card, hintPose, {Spatial::NotificationLayout::kCardWidth, height}, base, true);
     }
     // Beams from the controllers and cursors where they meet a window.
     const auto beam = layers.find(kBeamLayer);
@@ -6814,11 +8296,33 @@ void XrCompositor::Impl::frame(LayerBridge &bridge, const Options &options)
     endInfo.layers = headers.data();
     const Clock::time_point endStart = Clock::now();
     const XrResult result = xrEndFrame(session, &endInfo);
+    {
+        // Spare swapchains destroyed after the frame went out (one at most, none while a video plays).
+        const Clock::time_point spareStart = Clock::now();
+        pruneSpareSwapchains(false);
+        spareTime.add(msSince(spareStart));
+    }
     endTime.add(msSince(endStart));
     const double work = msSince(frameStart);
     workTime.add(work);
     otherTime.add(work - copyTime.last - controllerTime.last - endTime.last);
     slowFrames += work > 9.0;
+    // RIFT_HOME_LOG_SLOW_FRAMES=1 (desk checks): each frame whose own work took more than 9 ms, by stage.
+    static const bool logSlow = qEnvironmentVariableIntValue("RIFT_HOME_LOG_SLOW_FRAMES") == 1;
+    if (logSlow && work > 9.0) {
+        qCInfo(lcXr).noquote() << QStringLiteral("slow frame: %1 ms: copies %2 (layers destroyed %3, recording %4, GPU wait %5), "
+                                                 "%6 swapchain(s) made, images made in %7 ms, xrEndFrame %8, the rest %9 (the last eyes' wait %10)")
+                                      .arg(work, 0, 'f', 1)
+                                      .arg(copyTime.last, 0, 'f', 1)
+                                      .arg(destroyTime.last, 0, 'f', 1)
+                                      .arg(recordTime.last, 0, 'f', 1)
+                                      .arg(copyWaitTime.last, 0, 'f', 1)
+                                      .arg(swapchainCount - frameSwapchainsStart)
+                                      .arg(imageMakeTime.last, 0, 'f', 1)
+                                      .arg(endTime.last, 0, 'f', 1)
+                                      .arg(otherTime.last, 0, 'f', 1)
+                                      .arg(eyeWaitLast, 0, 'f', 1);
+    }
     if (result != lastEndFrame) {
         lastEndFrame = result;
         check(result, "xrEndFrame");
@@ -6887,7 +8391,7 @@ bool XrCompositor::Impl::readBack(const SurfaceLayer &layer, Readback &out)
     }
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, out.buffer, &requirements);
-    const int32_t type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const int32_t type = readBackMemoryType(requirements.memoryTypeBits);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = requirements.size;
     mai.memoryTypeIndex = uint32_t(std::max(type, 0));
@@ -7198,7 +8702,19 @@ void XrCompositor::Impl::logStats()
         qCInfo(lcXr).noquote() << QStringLiteral("10 s: copies' parts ms (mean/most): layers destroyed %1, spare swapchains destroyed %2, swapchain image waits %3, dmabuf imports %4, recording %5 (imports in it), finishing %6")
                                       .arg(stage(destroyTime), stage(spareTime), stage(imageWaitTime), stage(importTime), stage(recordTime), stage(finishTime))
                                << (offFrame ? QStringLiteral("| %1 imported off the frame thread, %2 ms, most %3").arg(offFrame).arg(offFrameMs, 0, 'f', 1).arg(offFrameMost, 0, 'f', 1)
-                                            : QString());
+                                            : QString())
+                               << (imagesMade ? QStringLiteral("| %1 image(s) made, %2 ms a frame at most").arg(imagesMade).arg(imageMakeTime.most, 0, 'f', 1) : QString())
+                               << (imagesReused ? QStringLiteral("| %1 spare image(s) taken").arg(imagesReused) : QString())
+                               << (shmPictures ? QStringLiteral("| %1 shm picture(s), %2 as their changed part: %3 MB sent of %4 MB")
+                                                     .arg(shmPictures)
+                                                     .arg(shmParts)
+                                                     .arg(shmSentMegabytes, 0, 'f', 1)
+                                                     .arg(shmWholeMegabytes, 0, 'f', 1)
+                                               : QString());
+        shmPictures = shmParts = imagesReused = 0;
+        shmSentMegabytes = shmWholeMegabytes = 0.0;
+        imagesMade = 0;
+        imageMakeTime = StageTime{};
     }
     workTime = copyTime = copyWaitTime = controllerTime = endTime = otherTime = swapchainTime = StageTime{};
     destroyTime = imageWaitTime = importTime = recordTime = finishTime = spareTime = StageTime{};
@@ -8587,11 +10103,16 @@ void XrCompositor::Impl::performMenu(LayerBridge &bridge, int hand, int windowId
     case Spatial::FrameControl::Stereo: {
         const bool on = layout.toggleVideo3d(windowId);
         qCInfo(lcXr) << "frame: window" << windowId << "3D" << (on ? "on" : "off");
-        showHint(on ? QStringLiteral("3D on") : QStringLiteral("3D off"),
-                 on ? (options.video3dReady ? QStringLiteral("A 3D film is shown in 3D; other video is made 3D (experimental).")
-                                            : QStringLiteral("A 3D film is shown in 3D. Other video needs the 3D setup first."))
-                    : QStringLiteral("The window as it is, to both eyes."),
-                 3);
+        if (on && !options.video3dReady && !options.video3dNeed.isEmpty()) {
+            // What 2D video still lacks, and where to set it (a 3D film needs nothing).
+            showHint(options.video3dNeed, options.video3dNeedHow + QStringLiteral(" 3D films need no setup."), 8);
+        } else {
+            showHint(on ? QStringLiteral("3D on") : QStringLiteral("3D off"),
+                     on ? (options.video3dReady ? QStringLiteral("A 3D film is shown in 3D; other video is made 3D.")
+                                                : QStringLiteral("A 3D film is shown in 3D. Other video needs the 3D setup first."))
+                        : QStringLiteral("The window as it is, to both eyes."),
+                     3);
+        }
         break;
     }
 
@@ -8735,7 +10256,8 @@ void XrCompositor::Impl::showHint(const QString &title, const QString &text, int
     const Spatial::Vec3 direction = Spatial::directionOf(Spatial::azimuthOf(forward)) * std::cos(pitch) + Spatial::Vec3{0.0f, std::sin(pitch), 0.0f};
     const Spatial::Vec3 position = head.position + direction * kNoteCardDistance;
     hintPose = {facingEye(position), position};
-    paintArt(kHintLayer, &FrameArt::notificationCard, FrameArt::NotificationArt{QStringLiteral("Rift Home"), title, text, QImage(), false}, 0,
+    // Its whole text, wrapped (a notification's card cut it to one line).
+    paintArt(kHintLayer, &FrameArt::hintCard, FrameArt::NotificationArt{QStringLiteral("Rift Home"), title, text, QImage(), false, {}}, 0,
              options.frameTheme);
     hintUntil = Clock::now() + std::chrono::seconds(seconds);
 }
@@ -9463,7 +10985,9 @@ void XrCompositor::Impl::updateChromeArt()
                 c.hovered = chromeHits[h]->control;
             }
         }
-        c.visible = dragged || now - c.lastNear < std::chrono::milliseconds(600);
+        // RIFT_HOME_TEST_FRAME_SHOWN=1 (desk checks): every window's frame shows, wherever the ray is.
+        static const bool frameShown = qEnvironmentVariableIntValue("RIFT_HOME_TEST_FRAME_SHOWN") == 1;
+        c.visible = frameShown || dragged || now - c.lastNear < std::chrono::milliseconds(600);
         const auto stateOf = [&](Spatial::FrameControl control) {
             if (chromeDrag && chromeDrag->windowId == id && chromeDrag->control == control) {
                 return FrameArt::State::Pressed;
@@ -9516,50 +11040,35 @@ void XrCompositor::Impl::updateChromeArt()
             paintArt(chromeLayer(id, kLabelPart), &FrameArt::label, text, options.frameTheme);
             c.labelArt = text;
         }
-        // Bars: drawn at their length (to a hundredth of a unit) and state.
-        const auto bar = [&](int part, std::optional<std::pair<int, int>> &art, bool vertical, float length, Spatial::FrameControl control) {
-            const std::pair key{int(std::lround(length / u * 100.0f)), int(stateOf(control))};
-            if (art != key) {
-                paintArt(chromeLayer(id, part), &FrameArt::bar, vertical, key.first / 100.0f, stateOf(control), options.frameTheme);
-                art = key;
+        // The strips: painted again when a control in them changes its look or moves (frameStrip's grid).
+        using Kind = FrameArt::StripPart::Kind;
+        using Control = Spatial::FrameControl;
+        const auto slot = [&](Kind kind, const Spatial::FrameRect &rect, bool shown, Control control, int value = 0) {
+            return FrameArt::StripSlot{kind, rect, shown, stateOf(control), value};
+        };
+        const auto paintStrip = [&](int part, std::optional<FrameArt::Strip> &art, Spatial::FrameRect &place, const std::vector<FrameArt::StripSlot> &places) {
+            auto [strip, rect] = FrameArt::frameStrip(places, u);
+            place = rect;
+            if (art != strip) {
+                paintArt(chromeLayer(id, part), &FrameArt::strip, strip, options.frameTheme);
+                art = std::move(strip);
             }
         };
-        bar(kTiltPart, c.tiltArt, true, c.frame.tilt.height, Spatial::FrameControl::Tilt);
-        bar(kGrabPart, c.grabArt, false, c.frame.grab.width, Spatial::FrameControl::Grab);
-        const std::pair resetKey{0, int(stateOf(Spatial::FrameControl::ResetTilt))};
-        if (c.resetArt != resetKey) {
-            paintArt(chromeLayer(id, kResetPart), &FrameArt::resetDot, stateOf(Spatial::FrameControl::ResetTilt), options.frameTheme);
-            c.resetArt = resetKey;
-        }
-        if (cylinderLayers) {
-            // The curvature slider: its track (lit with the knob), the knob, the flat dot.
-            bar(kCurvePart, c.curveArt, false, c.frame.curve.width, Spatial::FrameControl::Curve);
-            const std::pair knobKey{0, int(stateOf(Spatial::FrameControl::Curve))};
-            if (c.knobArt != knobKey) {
-                paintArt(chromeLayer(id, kKnobPart), &FrameArt::knob, stateOf(Spatial::FrameControl::Curve), options.frameTheme);
-                c.knobArt = knobKey;
-            }
-            const std::pair flatKey{0, int(stateOf(Spatial::FrameControl::ResetCurve))};
-            if (c.flatArt != flatKey) {
-                paintArt(chromeLayer(id, kFlatPart), &FrameArt::flatDot, stateOf(Spatial::FrameControl::ResetCurve), options.frameTheme);
-                c.flatArt = flatKey;
-            }
-        }
-        const std::pair resizeKey{0, int(stateOf(Spatial::FrameControl::Resize))};
-        if (c.resizeArt != resizeKey) {
-            paintArt(chromeLayer(id, kResizePart), &FrameArt::resizeDot, stateOf(Spatial::FrameControl::Resize), options.frameTheme);
-            c.resizeArt = resizeKey;
-        }
-        const std::pair lockKey{window.locked, int(stateOf(Spatial::FrameControl::Lock))};
-        if (c.lockArt != lockKey) {
-            paintArt(chromeLayer(id, kLockPart), &FrameArt::lockDot, window.locked, stateOf(Spatial::FrameControl::Lock), options.frameTheme);
-            c.lockArt = lockKey;
-        }
-        const std::pair scaleKey{int(std::lround(c.frame.cornerRadius / u * 1000.0f)), int(stateOf(Spatial::FrameControl::Scale))};
-        if (c.scaleArt != scaleKey) {
-            paintArt(chromeLayer(id, kScalePart), &FrameArt::scaleCorner, scaleKey.first / 1000.0f, stateOf(Spatial::FrameControl::Scale), options.frameTheme);
-            c.scaleArt = scaleKey;
-        }
+        // The curvature slider (track lit with the knob, the knob where the curvature is, the flat dot) only where windows
+        // can bend; the resize button not on a fullscreen window (its size in pixels is the screen's; the scale handle
+        // makes it bigger), except the cinema screen: any size and shape, the app fills it.
+        const float knob = Spatial::FrameLayout::kKnob * u;
+        const Spatial::FrameRect knobRect{c.frame.knobX(window.curvature), c.frame.curve.y, knob, knob};
+        paintStrip(kTopStrip, c.topArt, c.topStrip,
+                   {slot(Kind::LockDot, c.frame.lock, true, Control::Lock, window.locked ? 1 : 0),
+                    slot(Kind::Bar, c.frame.curve, cylinderLayers, Control::Curve), slot(Kind::Knob, knobRect, cylinderLayers, Control::Curve),
+                    slot(Kind::FlatDot, c.frame.resetCurve, cylinderLayers, Control::ResetCurve),
+                    slot(Kind::ResizeDot, c.frame.resize, resizable(window), Control::Resize)});
+        paintStrip(kSideStrip, c.sideArt, c.sideStrip,
+                   {slot(Kind::VerticalBar, c.frame.tilt, true, Control::Tilt), slot(Kind::ResetDot, c.frame.resetTilt, true, Control::ResetTilt)});
+        paintStrip(kBottomStrip, c.bottomArt, c.bottomStrip,
+                   {slot(Kind::Bar, c.frame.grab, true, Control::Grab),
+                    slot(Kind::ScaleCorner, c.frame.scale, true, Control::Scale, int(std::lround(c.frame.cornerRadius / u * 1000.0f)))});
     }
 }
 
@@ -10323,11 +11832,20 @@ void XrCompositor::Impl::applySettings(const XrCompositor::LiveSettings &setting
     layout.setArrangementCurve(options.windowCurve);
     options.buttons = settings.buttons;
     if (settings.video3dReady != options.video3dReady) {
-        qCInfo(lcXr) << "3D video:" << (settings.video3dReady ? "set up, windows' menus offer 3D" : "not set up, no 3D in windows' menus");
+        qCInfo(lcXr).noquote() << "3D video:" << (settings.video3dReady ? QStringLiteral("set up, windows' menus offer 3D") : QStringLiteral("not set up: ") + settings.video3dNeed);
+    }
+    if (settings.video3dReady && (settings.video3dCardPci != options.video3dCardPci || settings.video3dRuntime != options.video3dRuntime)) {
+        qCInfo(lcXr).noquote() << "3D video: the depth model on" << (settings.video3dCardName.isEmpty() ? QStringLiteral("the headset's card") : settings.video3dCardName)
+                               << (settings.video3dCardPci.isEmpty() ? QString() : QStringLiteral("(%1)").arg(settings.video3dCardPci)) << "through"
+                               << settings.video3dRuntime;
     }
     options.video3dReady = settings.video3dReady;
+    options.video3dNeed = settings.video3dNeed;
+    options.video3dNeedHow = settings.video3dNeedHow;
     options.video3dRuntime = settings.video3dRuntime;
     options.video3dModel = settings.video3dModel;
+    options.video3dCardPci = settings.video3dCardPci;
+    options.video3dCardName = settings.video3dCardName;
     if (settings.video3dStrength != options.video3dStrength) {
         qCInfo(lcXr).noquote() << "3D video: depth" << QString::number(settings.video3dStrength * 100.0f, 'f', 2) << "% of the picture's width";
     }
@@ -10344,14 +11862,9 @@ void XrCompositor::Impl::applySettings(const XrCompositor::LiveSettings &setting
             c.labelArt.clear();
             c.statsArt.clear();
             c.aspectArt.reset();
-            c.tiltArt.reset();
-            c.grabArt.reset();
-            c.scaleArt.reset();
-            c.resetArt.reset();
-            c.curveArt.reset();
-            c.knobArt.reset();
-            c.flatArt.reset();
-            c.resizeArt.reset();
+            c.topArt.reset();
+            c.sideArt.reset();
+            c.bottomArt.reset();
         }
         dockArt.reset();
         dockBarArt.reset();
@@ -10375,6 +11888,7 @@ void XrCompositor::Impl::applySettings(const XrCompositor::LiveSettings &setting
         } else {
             auto job = std::make_shared<EnvironmentJob>();
             job->thread = std::thread([job = job.get(), path = options.environment, angle = options.environmentAngle, equirect = equirectLayers] {
+                pthread_setname_np(pthread_self(), "rh-room");
                 bool panorama = false;
                 RoomImage room = roomFromFile(path, angle, equirect, panorama);
                 std::lock_guard lock(job->mutex);
@@ -10473,6 +11987,7 @@ void XrCompositor::stop()
 
 void XrCompositor::run()
 {
+    pthread_setname_np(pthread_self(), "rh-frame"); // (top and nvtop name it)
     if (!m_impl->init()) {
         qCWarning(lcXr) << "XR not started: windows stay in the flat view only";
         m_impl->shutdown();
@@ -10485,6 +12000,7 @@ void XrCompositor::run()
     }
     bool exit = false;
     bool exitRequested = false;
+    bool unworn = false; //!< closing: started because the headset was picked up, never put on (Impl::pickedUpUnworn)
     Clock::time_point deadline;
     m_impl->bindingRecorded = m_bindingRecorded;
     while (!exit) {
@@ -10495,6 +12011,11 @@ void XrCompositor::run()
             m_impl->lensTestCommand = true;
         }
         m_impl->pollEvents(exit);
+        if (!exitRequested && !unworn && m_impl->pickedUpUnworn()) {
+            qCInfo(lcXr) << "started because the headset was picked up, and it was not put on in" << Impl::kPickedUpWait.count() << "s: Rift Home closes";
+            unworn = true;
+            m_stop = true;
+        }
         if (m_stop && !exitRequested) {
             exitRequested = true;
             deadline = Clock::now() + std::chrono::seconds(3);
@@ -10526,7 +12047,9 @@ void XrCompositor::run()
     m_bridge.setImportRequest({}); // no more asks from the Wayland thread (one running now is waited for)
     m_impl->shutdown();
     qCInfo(lcXr) << "XR session ended";
-    if (!exitRequested && m_runtimeClosed) {
+    if (unworn && m_runtimeClosed) {
+        m_runtimeClosed(); // (Rift Home quits as when the runtime ends the session)
+    } else if (!exitRequested && m_runtimeClosed) {
         qCInfo(lcXr) << "the runtime ended the session (closed from the Rift panel, or gone): Rift Home quits";
         m_runtimeClosed();
     }

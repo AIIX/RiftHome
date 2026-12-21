@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace RiftHome::Xr::FrameArt
 {
@@ -478,6 +479,44 @@ QImage scaleCorner(float cornerRadius, State state, Theme theme)
     p.setPen(QPen(rim, 1.5));
     p.setBrush(body);
     p.drawPath(stroker.createStroke(path).simplified());
+    return image;
+}
+
+QImage strip(const Strip &controls, Theme theme)
+{
+    QImage image = canvas(controls.size.width(), controls.size.height());
+    QPainter p(&image);
+    p.setRenderHint(QPainter::SmoothPixmapTransform); // (a part's own size: drawn 1:1)
+    for (const StripPart &part : controls.parts) {
+        QImage art;
+        switch (part.kind) {
+        case StripPart::Kind::Bar:
+            art = bar(false, part.box.width() / kPixelsPerUnit, part.state, theme);
+            break;
+        case StripPart::Kind::VerticalBar:
+            art = bar(true, part.box.height() / kPixelsPerUnit, part.state, theme);
+            break;
+        case StripPart::Kind::ResetDot:
+            art = resetDot(part.state, theme);
+            break;
+        case StripPart::Kind::FlatDot:
+            art = flatDot(part.state, theme);
+            break;
+        case StripPart::Kind::Knob:
+            art = knob(part.state, theme);
+            break;
+        case StripPart::Kind::ResizeDot:
+            art = resizeDot(part.state, theme);
+            break;
+        case StripPart::Kind::LockDot:
+            art = lockDot(part.value != 0, part.state, theme);
+            break;
+        case StripPart::Kind::ScaleCorner:
+            art = scaleCorner(part.value / 1000.0f, part.state, theme);
+            break;
+        }
+        p.drawImage(QRectF(part.box), art);
+    }
     return image;
 }
 
@@ -1092,6 +1131,52 @@ void drawNotification(QPainter &p, const QRectF &boxWithActions, const Notificat
     p.drawLine(bc + QPointF(arm, -arm), bc + QPointF(-arm, arm));
 }
 
+//! The hint card's fonts and its text's places (pixels): its height from its wrapped text.
+struct HintLayout {
+    QFont app;
+    QFont title;
+    QFont body;
+    QString summary;
+    QString text;
+    QRectF appBox;
+    QRectF titleBox;
+    QRectF bodyBox;
+    int width = 0;
+    int height = 0;
+};
+
+HintLayout hintLayout(const NotificationArt &n)
+{
+    using Spatial::NotificationLayout;
+    const float k = kPixelsPerUnit;
+    HintLayout l;
+    // As a notification card's: a degree or more tall at the dock's 0.76 m.
+    l.app.setPixelSize(int(0.013f * k));
+    l.title.setWeight(QFont::DemiBold);
+    l.title.setPixelSize(int(0.017f * k));
+    l.body.setPixelSize(int(0.0145f * k));
+    l.summary = (n.summary.isEmpty() ? n.body : n.summary).simplified();
+    l.text = n.summary.isEmpty() ? QString() : n.body.simplified();
+    l.width = px(NotificationLayout::kCardWidth);
+    const qreal side = 0.024f * k;
+    const qreal width = l.width - 2.0 * side;
+    const qreal appHeight = QFontMetricsF(l.app).height();
+    const auto wrapped = [width](const QFont &font, const QString &text) {
+        return text.isEmpty() ? 0.0 : QFontMetricsF(font).boundingRect(QRectF(0, 0, width, 1e5), Qt::AlignLeft | Qt::TextWordWrap, text).height();
+    };
+    const qreal titleHeight = wrapped(l.title, l.summary);
+    const qreal textHeight = wrapped(l.body, l.text);
+    const qreal gap = textHeight > 0.0 ? 0.003f * k : 0.0;
+    const qreal top = 0.01f * k; // as a notification card's text
+    const qreal bottom = top + appHeight + titleHeight + gap + textHeight + 0.01f * k;
+    l.height = std::max(px(NotificationLayout::kCardHeight), int(std::ceil(bottom)));
+    const qreal y = top + (l.height - bottom) / 2.0; // a short message in the middle of the smallest card
+    l.appBox = QRectF(side, y, width, appHeight);
+    l.titleBox = QRectF(side, l.appBox.bottom(), width, titleHeight);
+    l.bodyBox = QRectF(side, l.titleBox.bottom() + gap, width, textHeight);
+    return l;
+}
+
 } // namespace
 
 QImage notificationCard(const NotificationArt &notification, int hovered, Theme theme)
@@ -1103,6 +1188,79 @@ QImage notificationCard(const NotificationArt &notification, int hovered, Theme 
     p.setRenderHint(QPainter::TextAntialiasing);
     drawNotification(p, QRectF(1, 1, image.width() - 2, image.height() - 2), notification, hovered, true, theme);
     return image;
+}
+
+QImage hintCard(const NotificationArt &hint, int, Theme theme)
+{
+    const HintLayout l = hintLayout(hint);
+    const Palette colours = palette(theme);
+    const float k = kPixelsPerUnit;
+    QImage image = canvas(l.width, l.height);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    const QRectF whole(1, 1, image.width() - 2, image.height() - 2);
+    p.setPen(QPen(colours.rim, 2.0));
+    p.setBrush(glassBrush(colours, theme, whole, 225, 175));
+    p.drawRoundedRect(whole, 0.022f * k, 0.022f * k);
+    p.setPen(withAlpha(colours.ink, 190));
+    p.setFont(l.app);
+    p.drawText(l.appBox, Qt::AlignLeft | Qt::AlignVCenter, hint.app.isEmpty() ? QStringLiteral("Rift Home") : hint.app);
+    p.setPen(colours.ink);
+    p.setFont(l.title);
+    p.drawText(l.titleBox, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, l.summary);
+    if (!l.text.isEmpty()) {
+        p.setPen(withAlpha(colours.ink, 225));
+        p.setFont(l.body);
+        p.drawText(l.bodyBox, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, l.text);
+    }
+    return image;
+}
+
+float hintCardHeight(const NotificationArt &hint)
+{
+    return float(hintLayout(hint).height) / kPixelsPerUnit;
+}
+
+std::pair<Strip, Spatial::FrameRect> frameStrip(const std::vector<StripSlot> &places, float unit)
+{
+    constexpr int kGrid = 4;
+    constexpr int kMargin = 8;
+    const float toPixels = kPixelsPerUnit / unit;
+    const auto onGrid = [](float pixels) {
+        return int(std::lround(pixels / kGrid)) * kGrid;
+    };
+    struct Box {
+        int left, top, width, height; // pixels, y up
+    };
+    std::vector<Box> boxes;
+    int left = std::numeric_limits<int>::max(), right = std::numeric_limits<int>::min();
+    int top = std::numeric_limits<int>::min(), bottom = std::numeric_limits<int>::max();
+    for (const StripSlot &slot : places) {
+        const int width = std::max(1, int(std::lround(slot.rect.width * toPixels)));
+        const int height = std::max(1, int(std::lround(slot.rect.height * toPixels)));
+        const Box box{onGrid(slot.rect.x * toPixels) - width / 2, onGrid(slot.rect.y * toPixels) + height / 2, width, height};
+        boxes.push_back(box);
+        left = std::min(left, box.left);
+        right = std::max(right, box.left + box.width);
+        top = std::max(top, box.top);
+        bottom = std::min(bottom, box.top - box.height);
+    }
+    left -= kMargin;
+    right += kMargin;
+    top += kMargin;
+    bottom -= kMargin;
+    Strip strip;
+    strip.size = QSize(right - left, top - bottom);
+    for (size_t i = 0; i < places.size(); ++i) {
+        if (places[i].shown) {
+            const Box &b = boxes[i];
+            strip.parts.push_back({places[i].kind, places[i].state, places[i].value, QRect(b.left - left, top - b.top, b.width, b.height)});
+        }
+    }
+    const Spatial::FrameRect place{(left + right) / 2.0f / toPixels, (top + bottom) / 2.0f / toPixels, (right - left) / toPixels,
+                                   (top - bottom) / toPixels};
+    return {std::move(strip), place};
 }
 
 QImage notificationList(const QList<NotificationArt> &list, int count, int hoveredRow, int hoveredPart, Theme theme)
